@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import ipaddress
 from http.cookiejar import CookieJar
+from http.cookies import CookieError, SimpleCookie
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -26,10 +27,11 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 if __package__:
-    from .zlibrary import ZLibrary
+    from .zlibrary import DownloadProblem, ZLibrary
 else:
-    from zlibrary import ZLibrary
+    from zlibrary import DownloadProblem, ZLibrary
 
+SESSION_SECONDS = 12 * 3600
 MAX = 256 * 1024 * 1024
 PREFIX = "/discover/api/"
 STATIC = Path(__file__).parent / "static"
@@ -598,6 +600,15 @@ class Shelf:
                 old = db.execute("SELECT id,status,note FROM jobs WHERE fingerprint=?", (fp,)).fetchone()
                 if old:
                     uid = old["id"]
+                    # Upgrade legacy ID-only failures only on another explicit selection.
+                    if (isinstance(link,tuple) and ":" in link[0] and old["status"]=="review"
+                            and old["note"] in ("Check Z-Library access, file and Calibre",
+                                                "Missing book reference. Select the file again in Add Book.")):
+                        changed = db.execute("UPDATE direct_books SET book=? WHERE id=? AND book=? AND ext=? AND origin=?",
+                                             (link[0],uid,link[0].split(":")[0],link[1],self.services.zlib.base))
+                        if changed.rowcount:
+                            db.execute("UPDATE jobs SET status='queued',note='' WHERE id=?", (uid,))
+                            return {"id":uid,"status":"queued"}
                     eligible = (not isinstance(link,tuple) and old["status"]=="review"
                                 and (old["note"]=="Check qBittorrent before resubmitting"
                                      or old["note"].endswith("Nothing submitted.")
@@ -741,6 +752,7 @@ class Shelf:
 
     def direct_import(self, job):
         uid = job["id"]
+        stage = "Z-Library download"
         try:
             provider = self.services.zlib
             if not provider or provider.base != job["origin"] or job["ext"] not in ("epub","pdf"):
@@ -749,13 +761,22 @@ class Shelf:
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp)/("book."+job["ext"])
                 provider.download(job["book"], path, MAX)
+                stage = "Book validation"
                 validate(path)
+                stage = "Calibre import"
                 self.update(uid,"importing",100)
                 status, calibre_id = self.services.add_with_id(path)
                 self.update(uid,status,100,calibre_id=calibre_id)
         except Exception as exc:
-            self.update(uid,"review",0,str(exc) if isinstance(exc,Problem)
-                        else "Check Z-Library access, file and Calibre")
+            if isinstance(exc, (Problem, DownloadProblem)):
+                note = str(exc)
+            elif stage == "Book validation":
+                note = "Book validation failed. The received file is invalid or incomplete."
+            elif stage == "Calibre import":
+                note = "Calibre import failed. Check the library before retrying."
+            else:
+                note = f"{stage} failed ({search_failure(exc)})."
+            self.update(uid,"review",0,note)
 
     def import_file(self, name, stream, size, *, stamp=None):
         suffix = Path(name).suffix.lower()
@@ -900,11 +921,11 @@ class DashboardAuth:
         with self.lock:
             if len(self.sessions) >= 32:
                 del self.sessions[next(iter(self.sessions))]
-            self.sessions[("Bearer "+token).encode()] = time.monotonic() + 12*3600
+            self.sessions[("Bearer "+token).encode()] = time.monotonic() + SESSION_SECONDS
         return token
 
-    def authorized(self, header):
-        if self.legacy and hmac.compare_digest(header, b"Bearer "+self.password):
+    def authorized(self, header, *, session_only=False):
+        if not session_only and self.legacy and hmac.compare_digest(header, b"Bearer "+self.password):
             return True
         with self.lock:
             return self.sessions.get(header, 0) > time.monotonic()
@@ -943,9 +964,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def reply(self, data, code=200):
+    def reply(self, data, code=200, *, cookie=None):
         body = json.dumps(data).encode()
         self.send_response(code)
+        if cookie is not None:
+            self.send_header("Set-Cookie", f"__Host-localshelf={cookie}; Path=/; Secure; HttpOnly; "
+                             f"SameSite=Strict; Max-Age={SESSION_SECONDS if cookie else 0}")
         self.send_header("Content-Type","application/json")
         self.send_header("Cache-Control","no-store")
         self.send_header("Content-Length",str(len(body)))
@@ -955,8 +979,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             header = self.headers.get("Authorization", "").encode()
-            if self.path != PREFIX+"login" and not self.server.auth.authorized(header):
-                if (self.path not in (PREFIX+"search", PREFIX+"request", PREFIX+"requests")
+            # Require a same-origin custom request header for ambient browser credentials.
+            browser = self.headers.get("X-LocalShelf-UI") == "1"
+            if browser:
+                if header or self.headers.get("Sec-Fetch-Site","same-origin") != "same-origin":
+                    return self.reply({"error":"Invalid dashboard request"},403)
+                try:
+                    cookie = SimpleCookie(self.headers.get("Cookie","")).get("__Host-localshelf")
+                    if cookie and re.fullmatch(r"[A-Za-z0-9_-]{43}",cookie.value):
+                        header = ("Bearer "+cookie.value).encode()
+                except CookieError:
+                    pass
+            if self.path != PREFIX+"login" and not self.server.auth.authorized(header,session_only=browser):
+                if (browser or self.path not in (PREFIX+"search", PREFIX+"request", PREFIX+"requests")
                         or not self.server.shelf.kindle_auth(header)):
                     return self.reply({"error":"Sign in again or check the Kindle key"},401)
             if self.path == PREFIX+"upload":
@@ -981,10 +1016,12 @@ class Handler(BaseHTTPRequestHandler):
                 token = self.server.auth.login(args.get("password"))
                 if not token:
                     return self.reply({"error":"Incorrect dashboard password"},401)
+                if browser:
+                    return self.reply({"signed_in":True},cookie=token)
                 answer = {"token":token}
             elif self.path == PREFIX+"logout":
                 self.server.auth.logout(header)
-                answer = {"signed_out":True}
+                return self.reply({"signed_out":True},cookie="" if browser else None)
             elif self.path == PREFIX+"dashboard":
                 answer = shelf.dashboard(args)
             elif self.path == PREFIX+"kindle-key":

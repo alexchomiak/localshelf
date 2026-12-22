@@ -3,12 +3,51 @@ See SHELFBRIDGE-LICENSE. Use only for material authorized for download.
 """
 from html.parser import HTMLParser
 from http.cookies import SimpleCookie
+import ipaddress
 import json
+import socket
+import http.client as http_client
 import re
 import time
 import urllib.parse as url
 import urllib.request as http
 import urllib.error
+
+
+class DownloadProblem(ValueError):
+    """Only fixed messages suitable for the request history."""
+
+
+class PublicHTTPS(http_client.HTTPSConnection):
+    """Connect to a validated public IP, keeping hostname-based TLS verification."""
+    def connect(self):
+        if self.port != 443:
+            raise DownloadProblem("Unsupported file server port")
+        addresses = socket.getaddrinfo(self.host, 443, type=socket.SOCK_STREAM)
+        for *_, addr in addresses:
+            ip = ipaddress.ip_address(addr[0])
+            if not ip.is_global or ip.is_multicast or ip.is_reserved:
+                raise DownloadProblem("Unsafe file server address")
+        def dial(target, timeout, source_address=None):
+            last = None
+            for *_, addr in addresses:
+                try:
+                    return socket.create_connection((addr[0],443),timeout,source_address)
+                except OSError as exc:
+                    last = exc
+            raise last or OSError("No file server address")
+        self._create_connection = dial
+        super().connect()
+
+
+class FileHandler(http.HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(PublicHTTPS,request)
+
+
+class NoFileRedirect(http.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
 
 
 class Cards(HTMLParser):
@@ -141,10 +180,16 @@ class ZLibrary:
                 if ext not in ("epub", "pdf") or not title:
                     continue
                 size = str(book.get("filesize") or "0")
+                reference = ident
+                if self.credentials:
+                    key = book.get("hash")
+                    if not isinstance(key,str) or not re.fullmatch(r"[a-zA-Z0-9]{1,128}",key):
+                        continue
+                    reference += ":" + key
                 name = str(book.get("filename") or "").split("/")[-1]
                 rows.append((dict(title=title, author=book.get("author"), filename=name,
                                   size=int(size) if size.isdecimal() and len(size)<16 else 0,
-                                  format=ext, guid=self.base+"/book/"+ident), (ident, ext)))
+                                  format=ext, guid=self.base+"/book/"+ident), (reference, ext)))
             if len(seen) == before:
                 return
             if rows:
@@ -159,32 +204,61 @@ class ZLibrary:
             time.sleep(0.5)
         raise ValueError("Page limit reached")
 
-    def download(self, ident, dest, limit):
-        if not re.fullmatch("[0-9]{1,20}", ident):
-            raise ValueError("Invalid book ID")
+    def download(self, reference, dest, limit):
+        ident, _, key = reference.partition(":")
+        if not re.fullmatch(r"[0-9]{1,20}", ident):
+            raise DownloadProblem("Invalid book reference. Search again.")
+        if self.credentials and not re.fullmatch(r"[a-zA-Z0-9]{1,128}",key):
+            raise DownloadProblem("Missing book reference. Select the file again in Add Book.")
         client = self.session()
-        address = self.base + "/dl/" + ident
+        if self.credentials:
+            result = self.api_request(client, f"/eapi/book/{ident}/{key}/file")
+            file = result.get("file")
+            if result.get("success") != 1 or not isinstance(file,dict):
+                raise DownloadProblem("Z-Library declined the file request. Check access and quota.")
+            if file.get("allowDownload") in (False, 0, "0"):
+                raise DownloadProblem("Z-Library disallowed the download. Check access and quota.")
+            if file.get("extension") and str(file["extension"]).lower() != dest.suffix[1:].lower():
+                raise DownloadProblem("Z-Library returned a different format. Select another file.")
+            link = file.get("downloadLink")
+            if not isinstance(link,str) or not link.strip():
+                raise DownloadProblem("Z-Library returned no download link. Check your quota.")
+            address = url.urljoin(self.base + "/",link)
+        else:
+            address = self.base + "/dl/" + ident
+        # Only the authenticated API can authorize a public file host. A separate
+        # opener never receives the account's cookie jar or API headers.
+        external = None
         for _ in range(5):
+            parts = url.urlsplit(address)
+            if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+                    or re.search(r"[\s\\\x00-\x1f]", address)):
+                raise DownloadProblem("Invalid HTTPS download link")
+            if not address.startswith(self.base + "/"):
+                if not self.credentials:
+                    raise DownloadProblem("Unexpected download origin")
+                if external is None:
+                    external = http.build_opener(http.ProxyHandler({}),NoFileRedirect(),FileHandler())
             try:
-                response = client.open(http.Request(address), timeout=45)
+                response = (external or client).open(http.Request(address),timeout=45)
             except urllib.error.HTTPError as exc:
                 with exc:
                     if exc.code not in (301,302,303,307,308) or not exc.headers.get("Location"):
                         raise
-                    address = url.urljoin(address, exc.headers["Location"])
-                    if not address.startswith(self.base + "/") or "\\" in address:
-                        raise ValueError("Unexpected download origin")
+                    address = url.urljoin(address,exc.headers["Location"])
                 continue
             with response, dest.open("xb") as out:
                 if response.status != 200:
-                    raise ValueError("Incomplete response")
+                    raise DownloadProblem("Incomplete file response")
+                if response.headers.get_content_type() in ("text/html","application/json"):
+                    raise DownloadProblem("Z-Library returned a web page or error instead of a book")
                 written = 0
                 while chunk := response.read(131072):
                     written += len(chunk)
                     if written > limit:
-                        raise ValueError("Download too large")
+                        raise DownloadProblem("Book exceeds the size limit")
                     out.write(chunk)
-                if written != int(response.headers.get("Content-Length", written)):
-                    raise ValueError("Incomplete file")
+                if not written or written != int(response.headers.get("Content-Length", written)):
+                    raise DownloadProblem("Incomplete book file")
                 return
-        raise ValueError("Redirect limit")
+        raise DownloadProblem("Too many file redirects")

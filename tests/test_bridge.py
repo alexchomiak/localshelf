@@ -135,6 +135,27 @@ class Tests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as denied:
             call("login", {"password":"incorrect"}, "")
         self.assertEqual(denied.exception.code,401)
+        def ui(route, cookie="", browser=True, payload=None):
+            headers={"Content-Type":"application/json","Cookie":cookie}
+            if browser:
+                headers["X-LocalShelf-UI"]="1"
+            req=urllib.request.Request(f"https://127.0.0.1:{server.server_port}/discover/api/"+route,
+                                       data=json.dumps(payload or {}).encode(),headers=headers)
+            with urllib.request.urlopen(req,context=trust,timeout=5) as res:
+                return json.load(res),res.headers.get("Set-Cookie","")
+        result, raw = ui("login",payload={"password":"fixture-password"})
+        self.assertEqual(result,{"signed_in":True})
+        for flag in ("Secure","HttpOnly","SameSite=Strict","Path=/","Max-Age=43200"):
+            self.assertIn(flag,raw)
+        cookie = raw.split(";")[0]
+        self.assertIn("counts",ui("dashboard",cookie)[0])
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            ui("dashboard",cookie,False)
+        self.assertEqual(denied.exception.code,401)
+        self.assertIn("Max-Age=0",ui("logout",cookie)[1])
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            ui("dashboard",cookie)
+        self.assertEqual(denied.exception.code,401)
         admin="Bearer "+call("login",{"password":"fixture-password"}, "")["token"]
         self.assertIn("counts",call("dashboard",{},admin))
         call("logout",{},admin)
@@ -430,7 +451,7 @@ class Tests(unittest.TestCase):
                     code, data = 200, {"success":1, "user":{"id":1}}
                 else:
                     code, data = 200, {"success":1, "pagination":{"next":False},
-                                      "books":[{"id":1,"title":"Test","extension":"pdf","filesize":10}]}
+                                      "books":[{"id":1,"hash":"test123","title":"Test","extension":"pdf","filesize":10}]}
                 res = urllib.response.addinfourl(io.BytesIO(json.dumps(data).encode()),headers,req.full_url,code)
                 res.msg = "fixture"
                 return res
@@ -438,7 +459,7 @@ class Tests(unittest.TestCase):
         client = b.client()
         client.add_handler(Fixture())
         provider=b.ZLibrary(base,lambda:client,b.read,("user","fixture"))
-        self.assertEqual(list(provider.pages("Test"))[0][0][1],("1","pdf"))
+        self.assertEqual(list(provider.pages("Test"))[0][0][1],("1:test123","pdf"))
         self.assertEqual([r.selector for r in calls],
                          ["/rpc.php","/rpc.php","/eapi/user/profile","/eapi/book/search"])
         self.assertEqual(calls[0].data,calls[1].data)
@@ -449,6 +470,41 @@ class Tests(unittest.TestCase):
         self.assertEqual(b.url.parse_qs(calls[-1].data.decode())["extensions[]"],["epub","pdf"])
         client.open(base+"/other").close()
         self.assertIsNone(calls[-1].get_header("Remix-userkey"))
+
+    def test_provider_download(self):
+        from server import zlibrary as z
+        provider=self.api.zlib=b.ZLibrary("https://fixture.example",b.client,b.read,("user","fixture"))
+        def select(ref):
+            row={"guid":"unique","title":"Test"}
+            return self.s.selection("Z-Library",row,(ref,"epub"),set())["id"]
+        uid=self.s.request(select("456"))["id"]
+        self.s.poll()
+        self.assertIn("Missing book reference",self.s.jobs()["items"][0]["note"])
+        self.assertEqual(self.s.request(select("456:abc"))["id"],uid)
+        file=self.path/"sample.epub"
+        epub(file)
+        link="https://cdn.example/file?token=private"
+        data={"success":1,"file":{"allowDownload":True,"extension":"epub","downloadLink":link}}
+        response=urllib.response.addinfourl(io.BytesIO(file.read_bytes()),Message(),link,200)
+        response.msg="OK"
+        with patch.object(provider,"session") as session, patch.object(provider,"api_request",return_value=data) as api, patch.object(z.FileHandler,"https_open",return_value=response) as fetch:
+            self.s.poll()
+            api.assert_called_once_with(session.return_value,"/eapi/book/456/abc/file")
+            session.return_value.open.assert_not_called()
+            self.assertIsNone(fetch.call_args.args[0].get_header("Cookie"))
+            self.assertIsNone(fetch.call_args.args[0].get_header("Remix-userkey"))
+            job=self.s.jobs()["items"][0]
+            self.assertEqual((job["status"],job["calibre_id"]),("imported","57"))
+            self.assertNotIn("private",str(job))
+            for props,reason in [({"allowDownload":False},"disallowed"),({"extension":"pdf"},"different format"),
+                                 ({"downloadLink":"http://cdn.example/x"},"HTTPS")]:
+                api.return_value={"success":1,"file":dict(data["file"],**props)}
+                with self.assertRaisesRegex(b.DownloadProblem,reason):
+                    provider.download("456:abc",file,100)
+            fetch.assert_called_once()
+        with patch.object(z.socket,"getaddrinfo",return_value=[(None,None,None,None,("127.0.0.1",443))]):
+            with self.assertRaisesRegex(b.DownloadProblem,"Unsafe"):
+                z.PublicHTTPS("cdn.example").connect()
 
     def test_provider_rejects_redirect_and_failed_profile(self):
         base="https://fixture.example"

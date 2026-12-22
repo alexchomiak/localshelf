@@ -20,7 +20,7 @@ Both paths leave originals untouched and remember identical files by content acr
 
 ### Optional Z-Library source
 
-Set `ZLIBRARY_URL` to an HTTPS base URL you trust and recreate the container. Leave it blank to disable the source. Anonymous mode parses HTML book cards that identify the format. For authenticated API search, set both `ZLIBRARY_EMAIL` and `ZLIBRARY_PASSWORD` privately. This adaptation of [ShelfBridge's Z-Library connector](https://github.com/selmant/shelfbridge/blob/main/internal/sources/zlib/search.go) uses a single configured origin and verified TLS. See [MIT notice](server/SHELFBRIDGE-LICENSE). It does not switch mirrors, forward credentials across hosts or bypass login challenges. Cross-origin download redirects, unsupported markup and missing formats may prevent imports. Direct downloads require one valid EPUB or PDF up to 256 MiB. The source may impose additional limits.
+Set `ZLIBRARY_URL` to an HTTPS base URL you trust and recreate the container. Leave it blank to disable the source. Anonymous mode parses HTML book cards that identify the format. For authenticated API search, set both `ZLIBRARY_EMAIL` and `ZLIBRARY_PASSWORD` privately. This adaptation of [ShelfBridge's Z-Library connector](https://github.com/selmant/shelfbridge/blob/main/internal/sources/zlib/search.go) uses a single configured origin and verified TLS. See [MIT notice](server/SHELFBRIDGE-LICENSE). It does not switch mirrors, forward credentials across hosts or bypass login challenges. Authenticated downloads resolve the file using the book ID and hash. External file hosts require public HTTPS on port 443 and receive no account headers or cookies. Anonymous downloads stay on the configured origin. Direct downloads require one valid EPUB or PDF up to 256 MiB. The source may impose additional limits.
 
 The clients use cursor-based long polling. Batches contain up to 60 items, waiting up to 1.5 seconds when empty. An idle cursor expires after 90 seconds. A selection is valid for up to 15 minutes, subject to cache eviction or restart. Results are deduplicated by release fingerprint and limited to 3,000 eligible options per search, up to 30 pages of 100 per indexer and 100 Z-Library pages. A provider can return fewer or ignore pagination. The web dashboard and Kindle can still show successful sources if another fails.
 
@@ -63,7 +63,7 @@ location /discover/ {
 
 Open `https://your-connector-host/discover/` after deployment. Node 22 builds the React and Vite frontend during the Docker build. The Python service serves the compiled files and the API on the same port.
 
-Sign in with `ADMIN_PASSWORD`. The dashboard exchanges it for a random session token in tab memory. Sign-out invalidates the session on the server. Reloading clears the local session. Server sessions expire after 12 hours or a restart. Keep the dashboard private and rate-limit login attempts at the proxy.
+Sign in with `ADMIN_PASSWORD`. The dashboard exchanges it for a Secure, HttpOnly, SameSite=Strict session cookie. Refresh keeps you on the current dashboard page. Sign-out revokes the session across tabs. Server sessions expire after 12 hours or a restart. Keep the dashboard private and rate-limit login attempts at the proxy.
 
 When upgrading, the old dashboard token still works as the password and an administrator bearer credential until you configure `ADMIN_PASSWORD` and recreate the container. This disables legacy administrator bearer access. Existing device keys remain valid with the same `/state` mount.
 

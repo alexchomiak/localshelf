@@ -71,17 +71,17 @@ const date = (stamp, full = false) =>
     minute: "2-digit",
     ...(full ? { year: "numeric" } : {}),
   });
-async function api(token, action, data = {}) {
+async function api(action, data = {}) {
   if (location.protocol !== "https:")
     throw Error("Open the dashboard over HTTPS.");
   const upload = action === "upload";
   const response = await fetch("/discover/api/" + action, {
     method: "POST",
-    credentials: "omit",
+    credentials: "same-origin",
     redirect: "error",
     cache: "no-store",
     headers: {
-      ...(token ? { Authorization: "Bearer " + token } : {}),
+      "X-LocalShelf-UI": "1",
       "Content-Type": upload ? "application/octet-stream" : "application/json",
       ...(upload ? { "X-File-Name": encodeURIComponent(data.name) } : {}),
     },
@@ -141,9 +141,9 @@ function Login({ enter }) {
     setBusy(true);
     setError("");
     try {
-      const { token } = await api(null, "login", { password });
-      const data = await api(token, "dashboard", { limit: 7 });
-      enter({ token, data });
+      await api("login", { password });
+      const data = await api("dashboard", { limit: 7 });
+      enter({ data });
     } catch (err) {
       setError(err.message);
       setBusy(false);
@@ -177,7 +177,7 @@ function Login({ enter }) {
             {busy ? "Connecting…" : "Sign in"}
             <ArrowRight />
           </button>
-          <small>Your session stays in this tab for up to 12 hours.</small>
+          <small>You stay signed in on this browser for up to 12 hours.</small>
         </form>
       </section>
     </main>
@@ -304,10 +304,13 @@ function KindleKey({ enabled, call, refresh }) {
     </section>
   );
 }
-function App({ session, logout }) {
+function App({ session, expire }) {
   const fileInput = useRef(null);
   const [uploading, setUploading] = useState(false);
-  const [page, setPage] = useState("overview"),
+  const [page, setPage] = useState(() => {
+    const name = location.hash.slice(1);
+    return Object.hasOwn(pages, name) ? name : "overview";
+  }),
     [group, setGroup] = useState("all"),
     [num, setNum] = useState(1);
   const [query, setQuery] = useState(""),
@@ -336,9 +339,9 @@ function App({ session, logout }) {
   const refresh = () => setRevision((n) => n + 1);
   const call = async (route, args) => {
     try {
-      return await api(session.token, route, args);
+      return await api(route, args);
     } catch (err) {
-      if (err.status === 401) logout();
+      if (err.status === 401) expire();
       throw err;
     }
   };
@@ -387,7 +390,17 @@ function App({ session, logout }) {
       return () => clearTimeout(t);
     }
   }, [notice]);
+  async function logout() {
+    try {
+      await call("logout");
+      history.replaceState(null, "", location.pathname);
+      expire();
+    } catch (err) {
+      if (err.status !== 401) setNotice("Sign out failed. Try again.");
+    }
+  }
   function go(p, filter = "all") {
+    history.replaceState(null, "", "#" + p);
     setPending("");
     searchId.current++;
     setPage(p);
@@ -990,15 +1003,29 @@ function App({ session, logout }) {
   );
 }
 function Root() {
-  const [session, set] = useState(null);
+  const [session, set] = useState();
+  const [error, setError] = useState("");
+  async function restore() {
+    setError("");
+    try {
+      set({ data: await api("dashboard", { limit: 7 }) });
+    } catch (err) {
+      if (err.status === 401) set(null);
+      else setError(err.message);
+    }
+  }
+  useEffect(() => { restore(); }, []);
+  if (session === undefined)
+    return (
+      <main className="login">
+        <section>
+          {error || "Checking session…"}
+          {error && <button onClick={restore}>Retry</button>}
+        </section>
+      </main>
+    );
   return session ? (
-    <App
-      session={session}
-      logout={() => {
-        set((current) => (current === session ? null : current));
-        api(session.token, "logout").catch(() => {});
-      }}
-    />
+    <App session={session} expire={() => set((s) => s === session ? null : s)} />
   ) : (
     <Login enter={set} />
   );

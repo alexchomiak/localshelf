@@ -46,18 +46,22 @@ test("dashboard with isolated sample requests", async (t) => {
     const path = url.pathname.slice("/discover/".length);
     if (!path.startsWith("api/"))
       return route.fulfill({ path: "dist/" + (path || "index.html") });
+    assert.equal(req.headers()["x-localshelf-ui"], "1");
+    assert.equal(req.headers().authorization, undefined);
+    const cookie = "__Host-localshelf=fixture";
+    const flags = "; Path=/; Secure; HttpOnly; SameSite=Strict";
     if (path === "api/login") {
       if (
         req.headers().authorization ||
         req.postDataJSON().password !== "sample"
       )
         return route.fulfill({ status: 401, json: {} });
-      return route.fulfill({ json: { token: "session-only" } });
+      return route.fulfill({ headers: { "set-cookie": cookie + flags }, json: { signed_in: true } });
     }
-    if (req.headers().authorization !== "Bearer session-only")
+    if ((await req.headerValue("cookie")) !== cookie)
       return route.fulfill({ status: 401, json: {} });
     if (path === "api/logout")
-      return route.fulfill({ json: { signed_out: true } });
+      return route.fulfill({ headers: { "set-cookie": cookie + flags + "; Max-Age=0" }, json: { signed_out: true } });
     if (path === "api/upload") {
       assert.equal(req.headers()["content-type"], "application/octet-stream");
       assert.equal(req.headers()["x-file-name"], "Test%20book.pdf");
@@ -169,6 +173,9 @@ test("dashboard with isolated sample requests", async (t) => {
     .waitFor();
   assert.match(await page.locator(".job").innerText(), /Secret Garden/);
   await click("Discover books");
+  await page.reload();
+  await page.getByLabel("Search releases").waitFor();
+  assert.equal(await page.evaluate(() => document.cookie), "");
   await page.getByLabel("Search releases").fill("Emma");
   await click("Search");
   await page.getByText("2 releases").waitFor();
@@ -201,6 +208,8 @@ test("dashboard with isolated sample requests", async (t) => {
   );
   await click("Open navigation");
   await click("Sign out");
+  await page.getByLabel("Administrator password").waitFor();
+  await page.reload();
   await page.getByLabel("Administrator password").waitFor();
   assert.equal(
     await page.evaluate(() => localStorage.length + sessionStorage.length),
