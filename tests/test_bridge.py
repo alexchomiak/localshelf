@@ -205,6 +205,44 @@ class Tests(unittest.TestCase):
         self.assertEqual(result["failed"],["Z-Library"])
         self.assertEqual(len(items),150)
 
+    def test_auto_indexers(self):
+        env = dict(QBIT_DOWNLOAD_ROOT="/downloads/books", CALIBRE_LIBRARY_ID="test")
+        rows = [{"id": i, "enable": i != 3, "protocol":"usenet" if i==4 else "torrent"}
+                for i in range(1,5)]
+        with patch.dict(os.environ, env, clear=True), patch.object(b, "secret",return_value="fixture"), \
+                patch.object(b,"endpoint",return_value="https://example.test"), \
+                patch.object(b,"read",return_value=json.dumps(rows)) as read:
+            service = b.Services()
+            self.assertEqual(service.enabled_indexers(), [1,2])
+            self.assertIn("2",service.check("prowlarr"))
+            os.environ["INDEXER_IDS"]=" "
+            self.assertEqual(b.Services().enabled_indexers(), [1,2])
+            os.environ["INDEXER_IDS"]="2, 3"
+            restricted = b.Services()
+            self.assertEqual(restricted.enabled_indexers(), [2])
+            with self.assertRaises(b.Problem):
+                restricted.check("prowlarr")
+            os.environ["INDEXER_IDS"]="2,invalid"
+            with self.assertRaises(b.Problem):
+                b.Services()
+            self.s.services=service
+            def run():
+                r=self.s.options({"query":"test"})
+                while r["more"]:
+                    r=self.s.options({"cursor":r["cursor"]})
+                return r
+            with patch.object(service, "pages", return_value=[]) as pages:
+                run()
+                self.assertEqual(sorted(c.args[1] for c in pages.call_args_list),[1,2])
+                pages.reset_mock()
+                read.return_value=json.dumps([rows[1]])
+                run()
+                self.assertEqual([c.args[1] for c in pages.call_args_list],[2])
+                read.return_value="[]"
+                self.assertEqual(run()["failed"], ["Prowlarr"])
+                with self.assertRaises(b.Problem):
+                    service.check("prowlarr")
+
     def test_paged_indexer(self):
         services = b.Services.__new__(b.Services)
         services.prowlarr = "https://indexer.example"

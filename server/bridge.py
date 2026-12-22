@@ -1,5 +1,6 @@
 """Single-household Local Shelf connector. No automatic author or feed scans."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 from http.cookiejar import CookieJar
@@ -119,10 +120,26 @@ class Services:
         self.q_pass = secret("qbit_password")
         self.cal_user = secret("calibre_user")
         self.cal_pass = secret("calibre_password")
-        self.indexers = [int(i) for i in os.environ["INDEXER_IDS"].split(",")]
+        raw = os.getenv("INDEXER_IDS", "").strip()
+        if raw and not re.fullmatch(r"[1-9][0-9]*(?:\s*,\s*[1-9][0-9]*)*", raw):
+            raise Problem("INDEXER_IDS must be blank or a comma-separated list of positive IDs")
+        self.indexers = set(map(int, raw.split(","))) if raw else set()
+
+    def enabled_indexers(self, check=False):
+        body = read(client(), self.prowlarr + "/api/v1/indexer",
+                    headers={"X-Api-Key": self.api_key})
+        enabled = {row["id"] for row in json.loads(body)
+                   if row.get("enable") and str(row.get("protocol")).lower() == "torrent"}
+        if self.indexers:
+            if check and not self.indexers.issubset(enabled):
+                raise Problem("A selected indexer is missing, disabled or not a torrent indexer.")
+            enabled &= self.indexers
+        if not enabled:
+            raise Problem("No enabled torrent indexers available for this search.")
+        return sorted(enabled)
 
     def search(self, term):
-        params = {"query": term, "categories": [7020], "indexerIds": self.indexers, "type": "search"}
+        params = {"query": term, "categories": [7020], "indexerIds": self.enabled_indexers(), "type": "search"}
         result = read(client(), self.prowlarr + "/api/v1/search?" + url.urlencode(params, doseq=True),
                       headers={"X-Api-Key": self.api_key})
         return [(row, source(row, self.prowlarr)) for row in json.loads(result)]
@@ -159,12 +176,8 @@ class Services:
 
     def check(self, name):
         if name == "prowlarr":
-            body = read(client(), self.prowlarr + "/api/v1/indexer",
-                        headers={"X-Api-Key": self.api_key})
-            enabled = {x["id"] for x in json.loads(body) if x.get("enable")}
-            if not set(self.indexers).issubset(enabled):
-                raise Problem("One or more configured indexers are missing or disabled.")
-            return "Configured indexers enabled"
+            count = len(self.enabled_indexers(check=True))
+            return f"Enabled torrent indexers: {count}"
         if name == "qbit":
             if self.category not in json.loads(self.qb()("torrents/categories")):
                 raise Problem("The configured category is missing.")
@@ -322,17 +335,18 @@ class Shelf:
                 query = self.term(args.get("query"))
                 if len(self.streams) >= 12:
                     raise Problem("Too many active searches. Try again shortly.")
-                sources = {"Prowlarr":lambda: (self.services.search(query),)}
-                if hasattr(self.services,"pages"):
-                    sources = {"Prowlarr #"+str(i):lambda i=i:self.services.pages(query,i)
-                               for i in self.services.indexers}
+                sources = {"Prowlarr":None}
                 if getattr(self.services, "zlib", None):
                     sources = {"Z-Library":lambda: self.services.zlib.pages(query), **sources}
                 cursor = secrets.token_hex(16)
                 state = dict(expires=now+90, pending=set(sources), failed=[], items=[], seen=set())
                 self.streams[cursor] = state
                 for name, pages in sources.items():
-                    threading.Thread(target=self.produce, args=(state,name,pages),daemon=True).start()
+                    if name == "Prowlarr":
+                        worker = threading.Thread(target=self.prowlarr_search, args=(state,query),daemon=True)
+                    else:
+                        worker = threading.Thread(target=self.produce, args=(state,name,pages),daemon=True)
+                    worker.start()
             elif not isinstance(cursor,str) or cursor not in self.streams:
                 raise Problem("Search expired. Search again.")
             state = self.streams[cursor]
@@ -346,6 +360,30 @@ class Shelf:
                 self.streams.pop(cursor,None)
             return dict(cursor=cursor,more=more,items=batch,failed=list(state["failed"]),
                         pending=sorted(state["pending"]))
+
+    def prowlarr_search(self, state, query):
+        # Resolve the live list off the request thread so other sources can return first.
+        if not hasattr(self.services, "enabled_indexers"):
+            self.produce(state, "Prowlarr", lambda: (self.services.search(query),))
+            return
+        try:
+            ids = self.services.enabled_indexers()
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for indexer in ids:
+                    name = f"Prowlarr #{indexer}"
+                    with self.ready:
+                        if time.monotonic() > state["expires"]:
+                            return
+                        state["pending"].add(name)
+                    pool.submit(self.produce, state, name,
+                                lambda i=indexer: self.services.pages(query, i))
+        except Exception:
+            with self.ready:
+                state["failed"].append("Prowlarr")
+        finally:
+            with self.ready:
+                state["pending"].discard("Prowlarr")
+                self.ready.notify_all()
 
     def produce(self, state, name, pages):
         try:
