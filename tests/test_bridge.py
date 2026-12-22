@@ -672,6 +672,61 @@ class Tests(unittest.TestCase):
         client.open(base+"/other").close()
         self.assertIsNone(calls[-1].get_header("Remix-userkey"))
 
+    def test_provider_session_reuse(self):
+        from concurrent.futures import ThreadPoolExecutor
+        calls = []
+        def read(client, address, *args):
+            calls.append((client, address))
+            if address.endswith("/rpc.php"):
+                return b'{"response":{}}'
+            if address.endswith("/profile"):
+                return b'{"success":1,"user":{}}'
+            if address.endswith("/file"):
+                return b'{"success":1,"file":{"allowDownload":false}}'
+            return b'{"success":1,"books":[]}'
+        provider = b.ZLibrary("https://fixture.example", b.client, read, ("user","fixture"))
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            self.assertEqual(list(pool.map(lambda i: list(provider.pages(str(i))), range(5))), [[]]*5)
+        with self.assertRaisesRegex(b.DownloadProblem, "disallowed"):
+            provider.download("123:abc", self.path/"book.epub", 100)
+        self.assertEqual(len(set(client for client,_ in calls)), 1)
+        self.assertEqual(sum(addr.endswith("/rpc.php") for _,addr in calls), 1)
+        self.assertEqual(sum(addr.endswith("/profile") for _,addr in calls), 1)
+
+    def test_provider_session_refresh(self):
+        from server.zlibrary import MissingSession
+        provider = b.ZLibrary("https://fixture.example", b.client, b.read, ("user","fixture"))
+        def denied(code):
+            return urllib.error.HTTPError("https://fixture.example", code, "fixture", {}, None)
+        empty = {"success":1,"books":[]}
+        with patch.object(provider, "_login", side_effect=b.client) as login, patch.object(provider, "api_request") as api:
+            api.side_effect = [empty, MissingSession("Login rejected"), empty, denied(403),
+                               denied(401), empty, denied(401), denied(401)]
+            for expected in (1,2):
+                self.assertEqual(list(provider.pages("Test")), [])
+                self.assertEqual(login.call_count, expected)
+            with self.assertRaises(urllib.error.HTTPError):
+                list(provider.pages("Test"))
+            self.assertEqual(login.call_count, 2)
+            self.assertEqual(list(provider.pages("Test")), [])
+            self.assertEqual(login.call_count, 3)
+            with self.assertRaises(urllib.error.HTTPError):
+                list(provider.pages("Test"))
+            with self.assertRaisesRegex(ValueError, "Login cooldown"):
+                list(provider.pages("Test"))
+            self.assertEqual(login.call_count, 4)
+
+    def test_provider_login_cooldown(self):
+        provider = b.ZLibrary("https://fixture.example", b.client, b.read, ("user","fixture"))
+        with patch.object(provider, "_login", side_effect=[ValueError("Login rejected"), b.client()]) as login, \
+                patch("server.zlibrary.time.monotonic", side_effect=[0, 1, 60, 61]):
+            with self.assertRaisesRegex(ValueError, "Login rejected"):
+                provider.session()
+            with self.assertRaisesRegex(ValueError, "Login cooldown"):
+                provider.session()
+            self.assertIs(provider.session(), provider.session())
+            self.assertEqual(login.call_count, 2)
+
     def test_provider_download(self):
         from server import zlibrary as z
         provider=self.api.zlib=b.ZLibrary("https://fixture.example",b.client,b.read,("user","fixture"))

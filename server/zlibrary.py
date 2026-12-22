@@ -9,6 +9,7 @@ import socket
 import http.client as http_client
 import re
 import time
+import threading
 import urllib.parse as url
 import urllib.request as http
 import urllib.error
@@ -85,6 +86,10 @@ class Cards(HTMLParser):
             self.card = None
 
 
+class MissingSession(ValueError):
+    """The cookie jar no longer has both account cookies for the API."""
+
+
 class AccountHeaders(http.BaseHandler):
     # Run after HTTPCookieProcessor so only cookies valid for this request qualify.
     handler_order = 550
@@ -97,7 +102,7 @@ class AccountHeaders(http.BaseHandler):
             cookies = SimpleCookie(request.get_header("Cookie", ""))
             for name in ("remix_userid", "remix_userkey"):
                 if name not in cookies:
-                    raise ValueError("Login rejected")
+                    raise MissingSession("Login rejected")
                 request.add_unredirected_header(name.replace("_", "-"), cookies[name].value)
         return request
 
@@ -106,6 +111,9 @@ class ZLibrary:
     def __init__(self, base, opener, read, credentials=None):
         self.base, self.opener, self.read = base, opener, read
         self.credentials = credentials
+        self._lock = threading.RLock()
+        self._client = None
+        self._retry_after = 0
 
     def api_request(self, client, path, form=None):
         address = self.base + path
@@ -129,22 +137,53 @@ class ZLibrary:
                     raise
 
     def session(self):
+        if not self.credentials:
+            return self.opener()
+        with self._lock:
+            if self._client is not None:
+                return self._client
+            if time.monotonic() < self._retry_after:
+                raise ValueError("Login cooldown")
+            try:
+                self._client = self._login()
+            except Exception:
+                self._retry_after = time.monotonic() + 60
+                raise
+            return self._client
+
+    def _login(self):
         client = self.opener()
-        if self.credentials:
-            client.add_handler(AccountHeaders(self.base))
-            email, password = self.credentials
-            response = self.api_request(client, "/rpc.php", {
-                "action": "login", "email": email, "password": password,
-                "site_mode": "books", "gg_json_mode": "1", "isSingleLogin": "1",
-                "isModal": "true", "redirectUrl": "",
-            })
-            result = response.get("response")
-            if response.get("errors") or not isinstance(result, dict) or result.get("validationError"):
-                raise ValueError("Login rejected")
-            profile = self.api_request(client, "/eapi/user/profile")
-            if profile.get("success") != 1 or not isinstance(profile.get("user"), dict):
-                raise ValueError("Login rejected")
+        client.add_handler(AccountHeaders(self.base))
+        email, password = self.credentials
+        response = self.api_request(client, "/rpc.php", {
+            "action": "login", "email": email, "password": password,
+            "site_mode": "books", "gg_json_mode": "1", "isSingleLogin": "1",
+            "isModal": "true", "redirectUrl": "",
+        })
+        result = response.get("response")
+        if response.get("errors") or not isinstance(result, dict) or result.get("validationError"):
+            raise ValueError("Login rejected")
+        profile = self.api_request(client, "/eapi/user/profile")
+        if profile.get("success") != 1 or not isinstance(profile.get("user"), dict):
+            raise ValueError("Login rejected")
         return client
+
+    def _account_request(self, path, *args):
+        # Serialize access to the shared opener. Only refresh an existing session
+        # on explicit authentication failure, never on quota or permission errors.
+        with self._lock:
+            for attempt in range(2):
+                cached = self._client is not None
+                client = self.session()
+                try:
+                    return client, self.api_request(client, path, *args)
+                except (MissingSession, urllib.error.HTTPError) as exc:
+                    if isinstance(exc, urllib.error.HTTPError) and exc.code != 401:
+                        raise
+                    self._client = None
+                    if not cached or attempt:
+                        self._retry_after = time.monotonic() + 60
+                        raise
 
     def search_html(self, client, path):
         # Some hosts set a session cookie and redirect once to the identical search URL.
@@ -160,13 +199,14 @@ class ZLibrary:
                     raise
 
     def pages(self, query):
-        client = self.session()
+        if not self.credentials:
+            client = self.session()
         seen = set()
         for page in range(1, 101):
             if self.credentials:
                 form = url.urlencode({"message": query, "page": page, "limit": 25,
                                       "extensions[]": ["epub", "pdf"]}, doseq=True).encode()
-                payload = self.api_request(client, "/eapi/book/search", form)
+                _, payload = self._account_request("/eapi/book/search", form)
                 if payload.get("success") != 1 or not isinstance(payload.get("books"), list):
                     raise ValueError("Search rejected")
                 books = payload["books"]
@@ -219,9 +259,8 @@ class ZLibrary:
             raise DownloadProblem("Invalid book reference. Search again.")
         if self.credentials and not re.fullmatch(r"[a-zA-Z0-9]{1,128}",key):
             raise DownloadProblem("Missing book reference. Select the file again in Add Book.")
-        client = self.session()
         if self.credentials:
-            result = self.api_request(client, f"/eapi/book/{ident}/{key}/file")
+            client, result = self._account_request(f"/eapi/book/{ident}/{key}/file")
             file = result.get("file")
             if result.get("success") != 1 or not isinstance(file,dict):
                 raise DownloadProblem("Z-Library declined the file request. Check access and quota.")
@@ -234,6 +273,7 @@ class ZLibrary:
                 raise DownloadProblem("Z-Library returned no download link. Check your quota.")
             address = url.urljoin(self.base + "/",link)
         else:
+            client = self.session()
             address = self.base + "/dl/" + ident
         # Only the authenticated API can authorize a public file host. A separate
         # opener never receives the account's cookie jar or API headers.
@@ -250,7 +290,11 @@ class ZLibrary:
                     external = http.build_opener(http.ProxyHandler({}),NoFileRedirect(),FileHandler())
             try:
                 request = http.Request(address, headers={"User-Agent":USER_AGENT})
-                response = (external or client).open(request,timeout=45)
+                if external is not None:
+                    response = external.open(request,timeout=45)
+                else:
+                    with self._lock:
+                        response = client.open(request,timeout=45)
             except urllib.error.HTTPError as exc:
                 with exc:
                     if exc.code not in (301,302,303,307,308) or not exc.headers.get("Location"):
