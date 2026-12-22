@@ -219,6 +219,77 @@ function Dialog({ children, close }) {
     </dialog>
   );
 }
+function KindleKey({ enabled, call, refresh }) {
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function change(action) {
+    if (
+      enabled &&
+      !window.confirm(
+        "The current Kindle key will stop working immediately. Continue?",
+      )
+    )
+      return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await call("kindle-key", { action });
+      setKey(result.key || "");
+      refresh();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="panel device-key">
+      <header>
+        <h2>Kindle API key</h2>
+      </header>
+      <p>
+        One key allows search, book requests and shared request history.
+        Dashboard controls stay private.
+      </p>
+      <div>
+        <button
+          className="primary"
+          disabled={busy}
+          onClick={() => change("generate")}
+        >
+          <KeyRound />
+          {enabled ? "Replace key" : "Generate key"}
+        </button>
+        {enabled && (
+          <button
+            className="secondary"
+            disabled={busy}
+            onClick={() => change("revoke")}
+          >
+            Revoke key
+          </button>
+        )}
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {key && (
+        <Dialog close={() => setKey("")}>
+          <h2 id="dialog-title">Your Kindle API key</h2>
+          <p>
+            Save this key privately now. It appears only once. Enter it in Local
+            Shelf → Discover on your Kindle.
+          </p>
+          <code>{key}</code>
+          <footer>
+            <button className="primary" onClick={() => setKey("")}>
+              Done
+            </button>
+          </footer>
+        </Dialog>
+      )}
+    </section>
+  );
+}
 function App({ session, logout }) {
   const [page, setPage] = useState("overview"),
     [group, setGroup] = useState("all"),
@@ -645,6 +716,11 @@ function App({ session, logout }) {
                 server. Checks never queue a download or import a book.
               </p>
               {connections(true)}
+              <KindleKey
+                enabled={data.kindle_enabled}
+                call={call}
+                refresh={refresh}
+              />
               <p className="intro">
                 Change endpoints and credentials in your Unraid deployment.
                 Checks reset when the connector restarts.

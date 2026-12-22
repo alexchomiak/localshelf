@@ -241,6 +241,8 @@ class Shelf:
             conn.execute("""CREATE TABLE IF NOT EXISTS jobs(
                 id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE, title TEXT,
                 status TEXT, created INTEGER, progress INTEGER, note TEXT)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS kindle_key(
+                slot INTEGER PRIMARY KEY CHECK(slot=1), digest BLOB NOT NULL)""")
             conn.execute("UPDATE jobs SET status='review',note='Check Calibre before retrying' WHERE status='importing'")
 
     @contextlib.contextmanager
@@ -304,6 +306,25 @@ class Shelf:
             return {"items":[dict(j) for j in db.execute(
                 "SELECT id,title,status,progress,note FROM jobs ORDER BY rowid DESC LIMIT 50")]}
 
+    def manage_key(self, action):
+        if action not in ("generate", "revoke"):
+            raise Problem("Choose generate or revoke")
+        with self.connect() as db:
+            if action == "revoke":
+                db.execute("DELETE FROM kindle_key")
+                return {"enabled": False}
+            key = secrets.token_hex(16)
+            digest = hashlib.sha256(key.encode()).digest()
+            db.execute("INSERT OR REPLACE INTO kindle_key VALUES(1,?)", (digest,))
+            return {"enabled": True, "key": key}
+
+    def kindle_auth(self, header):
+        if not re.fullmatch(rb"Bearer [0-9a-f]{32}", header):
+            return False
+        with self.connect() as db:
+            row = db.execute("SELECT digest FROM kindle_key WHERE slot=1").fetchone()
+        return row is not None and hmac.compare_digest(row[0], hashlib.sha256(header[7:]).digest())
+
     def dashboard(self, args):
         group, query = args.get("group","all"), args.get("query","")
         page, limit = args.get("page",1), args.get("limit",12)
@@ -319,6 +340,7 @@ class Shelf:
             where += " AND status IN (" + ",".join("?" for _ in values) + ")"
             params.extend(values)
         with self.connect() as db:
+            kindle_enabled = db.execute("SELECT 1 FROM kindle_key").fetchone() is not None
             totals = dict(db.execute("SELECT status,COUNT(*) FROM jobs GROUP BY status"))
             counts = {k:sum(totals.get(state,0) for state in states) for k,states in GROUPS.items()}
             counts["all"] = sum(totals.values())
@@ -328,7 +350,7 @@ class Shelf:
                 "SELECT id,title,status,created,progress,note FROM jobs"+where+
                 " ORDER BY rowid DESC LIMIT ? OFFSET ?",[*params,limit,(page-1)*limit])]
         return dict(items=items,counts=counts,total=total,page=page,
-                    checks=self.checks.copy(),worker=self.worker_status)
+                    kindle_enabled=kindle_enabled,checks=self.checks.copy(),worker=self.worker_status)
 
     def check(self, name):
         if name not in ("prowlarr","qbit","calibre"):
@@ -428,9 +450,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if not hmac.compare_digest(self.headers.get("Authorization","").encode(), self.server.auth):
-            return self.reply({"error":"Check the Discover access token"},401)
         try:
+            header = self.headers.get("Authorization", "").encode()
+            if not hmac.compare_digest(header, self.server.auth):
+                if (self.path not in (PREFIX+"search", PREFIX+"request", PREFIX+"requests")
+                        or not self.server.shelf.kindle_auth(header)):
+                    return self.reply({"error":"Check the Discover access token"},401)
             n = int(self.headers.get("Content-Length",0))
             if not 0 < n <= 2048 or self.headers.get_content_type()!="application/json":
                 return self.reply({"error":"Invalid request"},400)
@@ -440,6 +465,8 @@ class Handler(BaseHTTPRequestHandler):
             shelf = self.server.shelf
             if self.path == PREFIX+"dashboard":
                 answer = shelf.dashboard(args)
+            elif self.path == PREFIX+"kindle-key":
+                answer = shelf.manage_key(args.get("action"))
             elif self.path == PREFIX+"check":
                 answer = shelf.check(args.get("service"))
             elif self.path == PREFIX+"recheck":

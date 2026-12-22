@@ -7,29 +7,47 @@ local Confirm=require("ui/widget/confirmbox")
 local json=require("rapidjson")
 local D={}
 local token
-local base="https://"..require("shelfconfig").discover.."/discover/api/"
+local setting="localshelf_discover_host"
+local function validHost(s)
+    if type(s)~="string" or #s>253 or not s:match("^[A-Za-z0-9.-]+$")
+        or not s:find(".",1,true) or s:find("..",1,true)
+        or s:sub(1,1)=="." or s:sub(-1)=="." then return false end
+    for label in s:gmatch("[^.]+") do
+        if #label>63 or label:sub(1,1)=="-" or label:sub(-1)=="-" then return false end
+    end
+    return true
+end
+local host=G_reader_settings and G_reader_settings:readSetting(setting)
+if not validHost(host) then host=require("shelfconfig").discover end
 local function info(text) UI:show(Info:new{text=text}) end
 local function menu(title,items)
     local m=Menu:new{title=title,item_table=items,width=require("device").screen:getWidth(),is_popout=false}
     m.close_callback=function() UI:close(m) end
     UI:show(m)
 end
-local function prompt(title,masked,nextfn)
+local function prompt(title,masked,nextfn,changeHost,initial)
     local dlg
     local function submit()
         local s=dlg:getInputText()
         UI:close(dlg)
         UI:nextTick(function() nextfn(s) end)
     end
-    dlg=Input:new{title=title,text_type=masked and "password" or nil,
-        buttons={{{text="Cancel",callback=function() UI:close(dlg) end},
-        {text=masked and "Connect" or "Search",is_enter_default=true,callback=submit}}}}
+    local buttons={{{text="Cancel",callback=function() UI:close(dlg) end},
+        {text=masked and "Connect" or initial and "Save" or "Search",is_enter_default=true,callback=submit}}}
+    if changeHost then
+        buttons[2]={{text="Change server",callback=function()
+            UI:close(dlg)
+            UI:nextTick(changeHost)
+        end}}
+    end
+    dlg=Input:new{title=title,input=initial or "",text_type=masked and "password" or nil,buttons=buttons}
     UI:show(dlg)
     dlg:onShowKeyboard()
 end
 local function post(view,route,args,done)
     if not token then return info("Connect to Discover first.") end
     view.account.work(view,route=="search" and "Searching…" or "Checking requests…",function(dir)
+        local base="https://"..host.."/discover/api/"
         local file=dir.."/feed"
         -- Encode payload and send authorization via stdin, never as command arguments.
         local body=json.encode(args)
@@ -90,17 +108,30 @@ local function search(view)
         end)
     end)
 end
+local function changeServer(view)
+    prompt("Discover hostname (HTTPS)",false,function(s)
+        if not validHost(s) or s:lower()=="discover.example.org" then
+            return info("Enter a DNS hostname without a scheme, port or path.")
+        end
+        token=nil
+        host=s:lower()
+        G_reader_settings:saveSetting(setting,host)
+        D.open(view)
+    end,nil,host=="discover.example.org" and "" or host)
+end
 function D.open(view)
+    if host=="discover.example.org" or not validHost(host) then return changeServer(view) end
     if not token then
-        return prompt("Discover access token · session only",true,function(s)
-            if #s<24 or #s>128 or not s:match("^[%w_-]+$") then return info("Enter the connector token, not a Calibre password.") end
+        return prompt("Kindle API key · session only\n"..host,true,function(s)
+            if #s<24 or #s>128 or not s:match("^[%w_-]+$") then return info("Enter your Kindle API key from Connections.") end
             token=s
             D.open(view)
-        end)
+        end,function() changeServer(view) end)
     end
     menu("Discover",{
         {text="Search releases",callback=function() search(view) end},
         {text="My requests",callback=function() requests(view) end},
+        {text="Change server · "..host,callback=function() changeServer(view) end},
         {text="Disconnect Discover",callback=function() token=nil end},
     })
 end

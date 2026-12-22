@@ -913,3 +913,21 @@ dialog footer {
     width: 45px;
   }
 }
+
+.device-key {
+  margin-top: 22px;
+}
+.device-key > p {
+  margin: 18px 22px;
+  line-height: 1.55;
+}
+.device-key > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 0 22px 22px;
+}
+.device-key code {
+  overflow-wrap: anywhere;
+  user-select: all;
+}

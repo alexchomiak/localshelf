@@ -11,6 +11,7 @@ test("dashboard with isolated sample requests", async (t) => {
     viewport: { width: 1440, height: 950 },
   });
   page.setDefaultTimeout(4000);
+  let enabled = false;
   const errors = [],
     writes = [],
     checks = {};
@@ -48,6 +49,12 @@ test("dashboard with isolated sample requests", async (t) => {
     if (req.headers().authorization !== "Bearer sample")
       return route.fulfill({ status: 401, json: {} });
     const body = req.postDataJSON();
+    if (path === "api/kindle-key") {
+      enabled = body.action === "generate";
+      return route.fulfill({
+        json: { enabled, key: enabled ? "sample-only" : undefined },
+      });
+    }
     if (path === "api/check") {
       checks[body.service] = {
         ok: true,
@@ -66,6 +73,7 @@ test("dashboard with isolated sample requests", async (t) => {
         json: {
           items: matches,
           worker: "running",
+          kindle_enabled: enabled,
           checks,
           page: 1,
           total: matches.length,
@@ -91,6 +99,13 @@ test("dashboard with isolated sample requests", async (t) => {
   await page.getByLabel("Discover token").fill("sample");
   await click("Sign in");
   await click("Manage");
+  await click("Generate key");
+  await page.getByText("sample-only").waitFor();
+  await click("Done");
+  await page.getByText("sample-only").waitFor({ state: "detached" });
+  page.once("dialog", (dialog) => dialog.accept());
+  await click("Revoke key");
+  await page.getByText("Generate key").waitFor();
   await click("Check all");
   await page.locator(".check.ok").nth(2).waitFor();
   await click("Overview");

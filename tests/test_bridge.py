@@ -104,6 +104,33 @@ class Tests(unittest.TestCase):
                 call(action, {}, "Bearer wrong")
             self.assertEqual(denied.exception.code, 401)
 
+        key = call("kindle-key", {"action":"generate"})["key"]
+        device = "Bearer " + key
+        self.assertTrue(call("dashboard", {})["kindle_enabled"])
+        self.assertNotIn(key, str(call("dashboard", {})))
+        selection = call("search", {"query":"Sample"}, device)["items"][0]["id"]
+        call("request", {"id":selection}, device)
+        self.assertTrue(call("requests", {}, device)["items"])
+        for route in ("dashboard", "kindle-key", "check", "recheck"):
+            with self.assertRaises(urllib.error.HTTPError) as denied:
+                call(route, {"action":"generate"}, device)
+            self.assertEqual(denied.exception.code, 401)
+        call("kindle-key", {"action":"revoke"})
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            call("requests", {}, device)
+        self.assertEqual(denied.exception.code, 401)
+
+    def test_kindle_key(self):
+        key = self.s.manage_key("generate")["key"]
+        header = ("Bearer " + key).encode()
+        self.assertNotIn(key.encode(), self.s.db.read_bytes())
+        self.s = b.Shelf(self.api, self.path, self.path)
+        self.assertTrue(self.s.kindle_auth(header))
+        self.s.manage_key("generate")
+        self.assertFalse(self.s.kindle_auth(header))
+        self.s.manage_key("revoke")
+        self.assertFalse(self.s.dashboard({})["kindle_enabled"])
+
     def test_dashboard(self):
         uid = self.s.request(self.id)["id"]
         self.assertEqual(self.s.dashboard({"query":"oRCh"})["total"], 1)

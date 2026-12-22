@@ -4,7 +4,7 @@ Request one ebook at a time from KOReader or the web dashboard. The standalone c
 
 ## How it works
 
-1. Tap **Discover** in the Local Shelf header. Enter your connector token for this session. **Search releases** sends your title or author query to Prowlarr's Books/EBook category (7020) on the specified indexers. The bridge offers up to 40 eligible torrent results with title, size and seed count. Search results expire after 15 minutes or a connector restart. Use only sources and books you have permission to download.
+1. Tap **Discover** in the Local Shelf header. Enter the connector hostname on first use and your Kindle API key for this session. **Search releases** sends your title or author query to Prowlarr's Books/EBook category (7020) on the specified indexers. The bridge offers up to 40 eligible torrent results with title, size and seed count. Search results expire after 15 minutes or a connector restart. Use only sources and books you have permission to download.
 2. Check the release and confirm **Request**. The server sends it to a dedicated qBittorrent category with a unique tag. The server accepts a magnet or a direct HTTPS torrent response hosted at the configured Prowlarr base URL. External torrent links, redirect chains, NZBs and releases without a usable size are excluded or rejected. Not every indexer will work.
 3. A single worker polls qBittorrent every 30 seconds while requests are pending. It accepts one completed EPUB or PDF up to 256 MiB, checks the file, and stages a temporary copy. It leaves qBittorrent's original in place for seeding and never asks qBittorrent to delete it. Multi-book packs and ambiguous files require manual review. The book size filter uses the indexer's estimate and does not enforce actual download traffic. Use a dedicated share with a quota.
 4. The bridge runs `calibredb add` against your authenticated HTTPS Content Server. The server manages its own library. No Calibre filesystem mount, watched folder, direct database edit or .calnotes mapping is involved. Calibre checks title/author duplicates on import. The bridge suppresses repeated requests for the same release. Different releases of the same book can still download.
@@ -35,16 +35,20 @@ Use one connector instance, a test Calibre library and a dedicated qBittorrent c
 
 Open `https://your-connector-host/discover/` after deployment. Node 22 builds the React and Vite frontend during the Docker build. The Python service serves the compiled files and the API on the same port.
 
-Sign in with the same Discover token used by the Kindle. Anyone with that token can see the household request history, submit requests, check integrations and retry imports. The dashboard keeps it in tab memory until sign-out or reload. Keep the dashboard private and configure credentials and endpoints through Unraid.
+Sign in with the administrator token from `secrets/discover_token`. Anyone with that token can see the household request history, submit requests, check integrations and retry imports. The dashboard keeps it in tab memory until sign-out or reload. Keep the dashboard private and configure credentials and endpoints through Unraid.
 
 - **Overview** refreshes every 15 seconds. Counts reflect connector requests only. Calibre remains the source for browsing the full library.
 - **Discover** searches eligible releases. Sending a request requires confirmation.
 - **Requests** filters by title and status. Before using **Recheck transfer**, inspect the tagged torrent and check whether the book already reached Calibre. Rechecking can retry an import from the existing transfer. It never submits another torrent.
 - **Connections** checks enabled Prowlarr indexers, the qBittorrent category and Calibre library read access on demand. A successful check does not certify write permissions or download availability. Results reset on restart.
 
+### Kindle API key
+
+Under **Connections → Generate key**, save the one-time key privately. Only its SHA-256 digest is stored in SQLite. One device key is active at a time. Replacing or revoking it disables future requests with the old key. Queued jobs continue. Restoring an older database backup can restore an old key, so replace it after restoring. Keep the administrator token off the Kindle. Existing clients with the administrator token retain full privileges until you rotate that token and restart the backend.
+
 ## Kindle client
 
-Back up the existing plugin first. Copy `kindle/localshelf_hosts.example` to `kindle/localshelf.koplugin/localshelf_hosts.lua` and set both DNS hostnames. Use names only, no scheme, paths or port. Set them to the same hostname if the proxy routes both services. OPDS is at `/opds` and Discover at `/discover/api/`. Hostname configuration is ignored by Git. Keep checkout defaults for tests.
+Back up the existing plugin first. Copy `kindle/localshelf_hosts.example` to `kindle/localshelf.koplugin/localshelf_hosts.lua` and set both DNS hostnames. Use names only, no scheme, paths or port. Set them to the same hostname if the proxy routes both services. OPDS is at `/opds` and Discover at `/discover/api/`. Hostname configuration is ignored by Git. On the Kindle, **Discover → Change server** overrides the Discover hostname and clears the session key on save. Enter a hostname only. KOReader saves it independently of the Calibre host. Keep checkout defaults for tests.
 
 Copy the configured `localshelf.koplugin` directory into `/mnt/us/koreader/plugins/` and restart KOReader. The code targets the Kindle build of KOReader 2026.03 with its built-in OPDS parser and system curl. It assumes the existing books are in `/mnt/us/calibre` and new Kindle downloads belong in `/mnt/us/CalibreShelf`. It supports Calibre OPDS 1 Atom catalogs with Newest or Title navigation. Other OPDS servers are untested.
 
@@ -61,14 +65,15 @@ Copy the configured `localshelf.koplugin` directory into `/mnt/us/koreader/plugi
 
 ## GitHub Actions and Docker Hub
 
-Push this repo to your own GitHub repository with default branch `main`. Every push to `main` publishes `latest` and a commit-specific tag to Docker Hub after all tests and the image build pass. Same-repository pull requests publish the tested merge build under a branch tag with a PR number to prevent naming collisions. For example, PR #42 from `feature/book-search` updates `feature-book-search-pr-42` on each successful run. Unsupported characters become hyphens and long names are shortened to fit Docker’s 128-character limit. Fork and Dependabot PRs only test and build. Closing a PR leaves its tag in Docker Hub. Set GitHub Actions variables `DOCKERHUB_USERNAME` and `DOCKERHUB_IMAGE` (for example `yourname/localshelf`), and the Actions secret `DOCKERHUB_TOKEN` with push permission. To publish manually from **Actions → Test and publish Local Shelf → Run workflow**, choose `main`, enable **publish**, and choose a tag. On main, the workflow pushes the tested Linux amd64 image and a second immutable-by-convention `sha-<12 characters>` tag. Pin a known working version for rollback. The Docker image includes the connector and built dashboard. Kindle files and deployment settings stay outside the image.
+Push this repo to your own GitHub repository with default branch `main`. Every push to `main` publishes `latest` and a commit-specific tag to Docker Hub after all tests and the image build pass. Same-repository pull requests publish the tested merge build under a branch tag with a PR number to prevent naming collisions. For example, PR #42 from `feature/book-search` updates `feature-book-search-pr-42` on each successful run. Unsupported characters become hyphens and long names are shortened to fit Docker’s 128-character limit. Fork and Dependabot PRs only test and build. Closing a PR leaves its tag in Docker Hub. Set repository Actions secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` with Docker Hub push permission. The image path is `<username>/localshelf`. The workflow ignores any older `DOCKERHUB_IMAGE` setting. To publish manually from **Actions → Test and publish Local Shelf → Run workflow**, choose `main`, enable **publish**, and choose a tag. On main, the workflow pushes the tested Linux amd64 image and a second immutable-by-convention `sha-<12 characters>` tag. Pin a known working version for rollback. The Docker image includes the connector and built dashboard. Kindle files and deployment settings stay outside the image.
 
 ## Interfaces
 
-All API routes accept JSON POST, require `Authorization: Bearer <discover_token>` and respond with JSON. The bridge never accepts a download URL from the Kindle.
+All API routes accept JSON POST, require `Authorization: Bearer <discover_token>` and respond with JSON. A generated Kindle key also works as the bearer token for search, request and requests only. The bridge never accepts a download URL from the Kindle.
 
 | Route | JSON input | Response |
 | --- | --- | --- |
+| `/discover/api/kindle-key` | `{"action":"generate"}` or `{"action":"revoke"}` | Admin only. Generation replaces any previous key and returns the new key once. |
 | `/discover/api/dashboard` | `{"page":1,"limit":12,"group":"all","query":""}` | Filtered requests, global counts, worker state and check results |
 | `/discover/api/check` | `{"service":"calibre"}` | Check result for calibre, qbit or prowlarr |
 | `/discover/api/recheck` | `{"id":"job-id"}` | Queued status for a job awaiting review |
