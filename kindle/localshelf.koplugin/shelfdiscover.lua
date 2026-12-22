@@ -251,12 +251,11 @@ local function requests(view)
         menu("Requests · tap to track or refresh",rows)
     end)
 end
-local function options(view,book,parent,original)
+local function options(view,book,parent)
     local grid
     local function finish()
         UI:close(grid)
         if parent then UI:close(parent) end
-        if original then UI:close(original) end
         view:refresh()
     end
     local function choose(row)
@@ -282,27 +281,7 @@ local function options(view,book,parent,original)
         UI:show(Confirm:new{text=description.."\n"..summary.."\n\nDownload and import into Calibre?",
             ok_text="Request",ok_callback=function() submit() end})
     end
-    grid=require("shelfresults"):new{account=view.account,books={},match=book,choose=choose,moreResults=true,
-        source=original and original.source or "Both"}
-    if not parent then
-        grid.browse=function()
-            post(grid,"search",{query=book.query,mode="books"},function(r)
-                local rows={}
-                for _,item in ipairs(r.items) do
-                    if item.title~="Search exact words" then
-                        rows[#rows+1]={title=item.title,author=item.author,year=item.year,query=item.query,
-                            remote=true,uuid="result"..(#rows+1),cover_id=item.cover_id}
-                    end
-                end
-                if #rows==0 then return info("No Open Library matches. Showing file results.") end
-                local titles
-                titles=require("shelfresults"):new{books=rows,term=book.query,account=view.account,
-                    exact=function() UI:close(titles) end,
-                    choose=function(item) options(view,item,titles,grid) end}
-                UI:show(titles,"ui")
-            end)
-        end
-    end
+    grid=require("shelfresults"):new{account=view.account,books={},match=book,choose=choose,moreResults=true}
     UI:show(grid,"ui")
     local function failed()
         if not grid.closed and not grid.waiting then grid:update(false,"Search interrupted. Try again.") end
@@ -327,7 +306,26 @@ end
 local function search(view)
     prompt("Add Book · title or author",false,function(q)
         if #q<2 or #q>160 then return info("Enter 2–160 characters.") end
-        options(view,{title=q,query=q})
+        post(view,"search",{query=q,mode="books"},function(r)
+            local rows={}
+            local function normalized(text)
+                return text:lower():gsub("%s+"," "):match("^%s*(.-)%s*$")
+            end
+            for _,book in ipairs(r.items) do
+                if book.title~="Search exact words" then
+                    -- Don't narrow an exact title search by appending catalog author metadata.
+                    local query=normalized(book.title)==normalized(q) and q or book.query
+                    rows[#rows+1]={title=book.title,author=book.author,year=book.year,query=query,
+                        remote=true,uuid="result"..(#rows+1),cover_id=book.cover_id}
+                end
+            end
+            local grid
+            local function exact() options(view,{title=q,query=q},grid) end
+            if #rows==0 then return exact() end
+            grid=require("shelfresults"):new{books=rows,term=q,exact=exact,account=view.account,
+                choose=function(book) options(view,book,grid) end}
+            UI:show(grid,"ui")
+        end)
     end)
 end
 local function changeServer(view,after)

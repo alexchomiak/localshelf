@@ -101,14 +101,13 @@ function Grid:paintResults(bb,u,hit,rect,label,arrow,pad,bar,foot)
             left=left+img.width+u(12)
         end
     end
-    local switch=self.browse or self.exact
-    local exactWidth=switch and u(158) or 0
+    local exactWidth=self.exact and u(158) or 0
     label(match and match.title or "Add Book",left,top*0.34,w-left-pad-exactWidth,22,true)
     local subtitle=self.warning or (match and (self.moreResults and "Searching…" or "Choose a file") or self.term)
     label(subtitle,left,top*0.71,w-left-pad-exactWidth,15,false,nil,gray)
-    if switch then
-        label(self.browse and "Book covers" or "All files",w-pad-exactWidth,top/2,exactWidth,17,true,"right")
-        hit(w-pad-exactWidth,0,pad+exactWidth,top,switch)
+    if self.exact then
+        label("All files",w-pad-exactWidth,top/2,exactWidth,17,true,"right")
+        hit(w-pad-exactWidth,0,pad+exactWidth,top,self.exact)
     end
     if self.warning then
         hit(left,top/2,w-left-pad-exactWidth,top/2,function()

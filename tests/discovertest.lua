@@ -33,7 +33,14 @@ t.rapidjson={encode=function(a)
     route=a.cursor and "second" or a.mode or a.id and "request" or "requests"
     return "{}" end,
     decode=function()
-        if route=="books" then return {items={{title="Test",author="Author",query="Test Author"}}} end
+        if route=="books" then
+            local items={{title="Search exact words",query=query}}
+            if query~="Sample" then
+                table.insert(items,1,{title="Test",author="Author",query="Test Author",cover_id="45"})
+                table.insert(items,2,{title="The Multiplier Mindset",query="The Multiplier Mindset Author",cover_id="46"})
+            end
+            return {items=items}
+        end
         if route=="options" then return {cursor="next",more=true,items={{source="Prowlarr",title="Test [PDF]",size=1048576,seeders=3,id="a"}}} end
         if route=="second" then return {items={{source="Z-Library",title="Test",filename="Test.epub",format="epub",size=0,id="b"}}} end
         if release=="a" and not retry then
@@ -99,21 +106,16 @@ assert(not stored)
 status="200ok"
 restart()
 enter(true)
-local function request(browse)
+local function request(index)
     D.open(view)
     assert(dialog.title:find("Add Book"))
     dialog.test="The Multiplier Mindset"
     dialog.buttons[1][2].callback()
-    assert(route=="options" and query=="The Multiplier Mindset" and dialog.browse)
-    local original,titles=dialog,dialog
-    if browse then
-        table.remove(scheduled,1)()
-        original.browse()
-        titles=dialog
-        assert(route=="books" and query=="The Multiplier Mindset")
-        titles.choose(titles.books[1])
-        assert(query=="Test Author" and not dialog.browse)
-    end
+    assert(route=="books" and query=="The Multiplier Mindset")
+    local titles=dialog
+    assert(#titles.books==2 and titles.books[1].cover_id=="45" and titles.books[1].remote)
+    if index then titles.choose(titles.books[index]) else titles.exact() end
+    assert(query==(index==1 and "Test Author" or "The Multiplier Mindset"))
     local grid=dialog
     assert(route=="options" and grid.books[1].source=="Prowlarr")
     assert(grid.books[1].kind=="PDF" and grid.books[1].sizeText=="1.0 MiB")
@@ -123,18 +125,18 @@ local function request(browse)
     assert(dialog.ok_text=="Request" and dialog.text:find("Z%-Library") and dialog.text:find("Test.epub"))
     dialog.ok_callback()
     assert(route=="request" and grid.step==1 and not grid.closed)
-    return grid,titles,original
+    return grid,titles
 end
-local grid,titles,original=request(true)
+local grid,titles=request(1)
 for i,state in ipairs({"downloading","importing","imported"}) do
     phase=state
     assert(not opened)
     table.remove(scheduled,1)()
     assert(grid.step==i+1)
 end
-assert(opened and grid.closed and titles.closed and original.closed)
+assert(opened and grid.closed and titles.closed)
 opened=false
-grid,titles=request()
+grid,titles=request(2)
 grid.background()
 assert(grid.closed and titles.closed)
 table.remove(scheduled,1)()
@@ -153,6 +155,7 @@ assert(route=="requests" and opened)
 D.open(view)
 dialog.test="Sample"
 dialog.buttons[1][2].callback()
+assert(route=="options" and query=="Sample")
 local results=dialog
 table.remove(scheduled,1)()
 results.choose(results.books[1])
