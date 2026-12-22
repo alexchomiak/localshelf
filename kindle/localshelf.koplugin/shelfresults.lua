@@ -6,20 +6,44 @@ local Grid=View:extend{results=true}
 local floor,min,max=math.floor,math.min,math.max
 local black,white,gray,line=BB.COLOR_BLACK,BB.COLOR_WHITE,BB.COLOR_GRAY_4,BB.COLOR_GRAY_B
 
+local providers={"Both","Z-Library","Prowlarr"}
+
+function Grid:filterSource(source)
+    if self.source==source then return end
+    self.source=source
+    self.page=1
+    self:selectBooks()
+    self:refresh()
+end
+
+function Grid:includeNew()
+    if self.source=="Both" then
+        self.selected=self.books
+    else
+        for i=self.included+1,#self.books do
+            local row=self.books[i]
+            if row.source==self.source then self.selected[#self.selected+1]=row end
+        end
+    end
+    self.included=#self.books
+    self.pages=max(1,math.ceil(#self.selected/self.per))
+end
+
 function Grid:selectBooks()
     local portrait=self.h>=self.w
     self.cols=self.match and (portrait and 2 or 3) or (portrait and 3 or 4)
     self.rows=self.match and portrait and 3 or 2
     self.per=self.cols*self.rows
-    self.selected=self.books
-    self.pages=max(1,math.ceil(#self.books/self.per))
+    self.source=self.source or "Both"
+    self.included,self.selected=0,{}
+    self:includeNew()
     self.page=min(self.page,self.pages)
     if not self.match then self.account.covers(self) end
 end
 
 function Grid:update(more,warning)
     self.moreResults,self.warning=more,warning
-    self.pages=max(1,math.ceil(#self.books/self.per))
+    self:includeNew()
     self:refresh()
 end
 
@@ -81,12 +105,25 @@ function Grid:paintResults(bb,u,hit,rect,label,arrow,pad,bar,foot)
         end)
     end
     rect(0,top-1,w,1,line)
+    if match then
+        local height=u(48)
+        for i,source in ipairs(providers) do
+            local x=floor((i-1)*w/3)
+            local width=floor(i*w/3)-x
+            local selected=self.source==source
+            label(source,x,top+height/2,width,16,selected,"center",selected and black or gray)
+            if selected then rect(x+pad,top+height-u(4),width-2*pad,u(4),black) end
+            hit(x,top,width,height,function() self:filterSource(source) end)
+        end
+        top=top+height
+        rect(0,top-1,w,1,line)
+    end
     local gap=u(14)
     local cw=floor((w-2*pad-(self.cols-1)*gap)/self.cols)
     local ch=floor((h-top-foot-(self.rows+1)*gap)/self.rows)
     local first=(self.page-1)*self.per
-    for i=0,min(self.per,#self.books-first)-1 do
-        local row=self.books[first+i+1]
+    for i=0,min(self.per,#self.selected-first)-1 do
+        local row=self.selected[first+i+1]
         local x=pad+(i%self.cols)*(cw+gap)
         local y=top+gap+floor(i/self.cols)*(ch+gap)
         if match then
@@ -122,13 +159,13 @@ function Grid:paintResults(bb,u,hit,rect,label,arrow,pad,bar,foot)
         end
         hit(x,y,cw,ch,function() self.choose(row) end)
     end
-    if #self.books==0 then
+    if #self.selected==0 then
         label(self.moreResults and "Looking for files…" or "No files found",pad,h/2,w-2*pad,21,true,"center")
     end
     rect(0,h-foot,w,1,line)
     local fy=h-foot/2
     local noun=match and "file" or "book"
-    label(#self.books.." "..noun..(#self.books==1 and "" or "s")..(self.moreResults and " · Searching…" or ""),
+    label(#self.selected.." "..noun..(#self.selected==1 and "" or "s")..(self.moreResults and " · Searching…" or ""),
         pad,fy,w/2,15,false,nil,gray)
     label(self.page.." of "..self.pages,w-u(158),fy,u(104),15,false,"center")
     if self.page>1 then arrow(w-u(185),fy,1) hit(w-u(220),h-foot,u(70),foot,function() self:move(-1) end) end

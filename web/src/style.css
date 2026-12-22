@@ -941,3 +941,19 @@ dialog footer {
   .bookActions { flex-wrap: wrap; }
   .bookActions .secondary { padding: 0 12px; height: 39px; font-size: 12px; }
 }
+
+.sourceFilter {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 0 16px 14px;
+  gap: 4px;
+}
+.sourceFilter button {
+  color: #39544b;
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.sourceFilter button:hover { background: #eef3ec; }
+.sourceFilter button[aria-pressed="true"] { color: white; background: #224c3e; }

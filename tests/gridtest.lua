@@ -61,15 +61,26 @@ local rows={}
 for i=1,8 do
     rows[i]={kind="EPUB",sizeText="512 KiB",name="Long name "..i,source="Z-Library",seeds="",detail="Author"}
 end
+rows[1].source="Prowlarr"
 v=Grid:new{match={title="Sample"},books=rows,choose=function(b)picked=b end,account=account}
 paint()
 assert(v.cols==2 and v.pages==2)
+tap(510,116)
+assert(v.source=="Prowlarr" and #v.selected==1 and v.pages==1)
+tap(300,119)
+assert(v.source=="Z-Library" and #v.selected==7)
+rows[9]=rows[1]
+rows[10]=rows[2]
+v:update(true)
+assert(#v.selected==8 and v.selected[1]==rows[2])
+tap(100,116)
+assert(v.source=="Both" and #v.selected==10)
 tap(300,170)
 assert(not picked)
 tap(425,165)
 assert(picked==rows[2])
 v:onShelfSwipe(nil,{direction="west"})
-rows[9]=rows[1]
+rows[11]=rows[1]
 v:update(false,"Unavailable")
 paint()
 assert(v.page==2)

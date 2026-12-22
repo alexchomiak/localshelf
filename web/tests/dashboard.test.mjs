@@ -171,6 +171,13 @@ test("dashboard with isolated sample requests", async (t) => {
   await click("Discover books");
   await page.getByLabel("Search releases").fill("Emma");
   await click("Search");
+  await page.getByText("2 releases").waitFor();
+  await click("Z-Library");
+  assert.equal(await page.locator(".release").count(), 1);
+  assert.match(await page.locator(".release").innerText(), /Sample.epub/);
+  await click("Prowlarr");
+  assert.match(await page.locator(".release").innerText(), /Emma/);
+  await click("Both");
   await click(/Sample.epub/);
   await page.getByText(/Download directly and import/).waitFor();
   await page

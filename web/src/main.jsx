@@ -322,6 +322,13 @@ function App({ session, logout }) {
   const [loading, setLoading] = useState(false),
     [results, setResults] = useState(null),
     [phrase, setPhrase] = useState("");
+  const [source, setSource] = useState("Both");
+  const releases = results?.items.filter(
+    (item) => source === "Both" || (item.source || "Prowlarr") === source,
+  ) ?? [];
+  const failures = results?.failed?.filter(
+    (name) => source === "Both" || name.startsWith(source),
+  ) ?? [];
   const [revision, setRevision] = useState(0);
   const [last, setLast] = useState(Date.now()),
     searchId = useRef(0);
@@ -428,6 +435,7 @@ function App({ session, logout }) {
     const q = phrase.trim();
     if (q.length < 2) return;
     const sequence = ++searchId.current;
+    setSource("Both");
     setPending("search");
     setResults(null);
     try {
@@ -824,16 +832,24 @@ function App({ session, logout }) {
                   </h2>
                   {results && (
                     <small>
-                      {results.items.length}{" "}
-                      {results.items.length === 1 ? "release" : "releases"}
+                      {releases.length}{" "}
+                      {releases.length === 1 ? "release" : "releases"}
                     </small>
                   )}
                 </header>
-                {results?.failed?.length > 0 && (
-                  <p role="alert">Unavailable: {results.failed.join(", ")}</p>
+                {results && (
+                  <div className="sourceFilter" role="group" aria-label="Filter by source">
+                    {["Both", "Z-Library", "Prowlarr"].map((name) => (
+                      <button key={name} aria-pressed={source === name}
+                        onClick={() => setSource(name)}>{name}</button>
+                    ))}
+                  </div>
                 )}
-                {results?.items.length ? (
-                  results.items.map((b) => (
+                {failures.length > 0 && (
+                  <p role="alert">Unavailable: {failures.join(", ")}</p>
+                )}
+                {releases.length ? (
+                  releases.map((b) => (
                     <button
                       key={b.id}
                       className="release"

@@ -260,7 +260,8 @@ local function options(view,book,parent,original)
                 end)
             end})
     end
-    grid=require("shelfresults"):new{account=view.account,books={},match=book,choose=choose,moreResults=true}
+    grid=require("shelfresults"):new{account=view.account,books={},match=book,choose=choose,moreResults=true,
+        source=original and original.source or "Both"}
     if not parent then
         grid.browse=function()
             post(grid,"search",{query=book.query,mode="books"},function(r)
