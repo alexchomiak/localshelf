@@ -1205,7 +1205,8 @@ def listener(host="0.0.0.0", port=None, secret_dir=Path("/run/secrets")):
             raise Problem("MCP_PUBLIC_URL must end in /mcp on the public HTTPS origin")
         mcp = mcp_api.Keycloak(resource, issuer, os.environ["MCP_CLIENT_ID"],
                                os.environ["MCP_ALLOWED_SUB"],
-                               lambda: read(client(), issuer + "/protocol/openid-connect/certs", timeout=6))
+                               lambda: read(client(), issuer + "/protocol/openid-connect/certs",
+                                            headers={"User-Agent": "LocalShelf/1.0"}, timeout=6))
     server = ThreadingHTTPServer((host, port), Handler)
     server.mcp = mcp
     if ctx:

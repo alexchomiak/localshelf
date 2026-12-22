@@ -1,13 +1,23 @@
 """Stateless Streamable HTTP MCP endpoint for a single Keycloak account."""
 import json
+import logging
 import re
 import threading
 import time
+from urllib.error import HTTPError
 
 CONFIG = ("MCP_PUBLIC_URL", "MCP_KEYCLOAK_ISSUER", "MCP_CLIENT_ID", "MCP_ALLOWED_SUB")
 METADATA = ("/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource")
 SCOPE = "localshelf"
 SCHEMES = [{"type": "oauth2", "scopes": [SCOPE]}]
+
+
+def reject(reason, status=None):
+    # Only fixed reason codes and numeric HTTP statuses. Never include exception
+    # text, request headers, URLs, token claims or key material.
+    suffix = f" status={status}" if type(status) is int and 100 <= status <= 599 else ""
+    logging.getLogger("localshelf.mcp.auth").warning("localshelf.mcp.auth reason=%s%s", reason, suffix)
+    return False
 
 
 class Keycloak:
@@ -27,32 +37,63 @@ class Keycloak:
     def authorized(self, header):
         import jwt
         if not header.startswith("Bearer ") or len(header) > 16384:
-            return False
+            return reject("invalid_authorization")
         token = header[7:]
         try:
             fields = jwt.get_unverified_header(token)
             kid = fields.get("kid")
             if not isinstance(kid, str) or not kid or fields.get("alg") != "RS256":
-                return False
+                return reject("invalid_jwt_header")
             with self.lock:
                 now = time.monotonic()
                 if (kid not in self.keys or now >= self.expires) and now >= self.refresh_after:
                     self.refresh_after = now + 15
-                    self.keys = {k["kid"]: jwt.PyJWK.from_dict(k, algorithm="RS256").key
-                                 for k in json.loads(self.fetch_keys())["keys"]
-                                 if k.get("use","sig") == "sig" and k.get("kty") == "RSA"
-                                 and k.get("alg","RS256") == "RS256" and k.get("kid")}
+                    try:
+                        raw = self.fetch_keys()
+                    except HTTPError as exc:
+                        return reject("jwks_http_error", exc.code)
+                    except Exception:
+                        return reject("jwks_fetch_failed")
+                    try:
+                        self.keys = {k["kid"]: jwt.PyJWK.from_dict(k, algorithm="RS256").key
+                                     for k in json.loads(raw)["keys"]
+                                     if k.get("use","sig") == "sig" and k.get("kty") == "RSA"
+                                     and k.get("alg","RS256") == "RS256" and k.get("kid")}
+                    except Exception:
+                        return reject("jwks_invalid")
                     self.expires = now + 300
-                if now >= self.expires or kid not in self.keys:
-                    return False
+                if now >= self.expires:
+                    return reject("jwks_unavailable")
+                if kid not in self.keys:
+                    return reject("unknown_kid" if self.keys else "jwks_no_compatible_keys")
                 key = self.keys[kid]
             claims = jwt.decode(token, key, algorithms=["RS256"], issuer=self.issuer,
                                 audience=self.resource, options={"require":["exp","iat","sub","iss","aud"]})
-            return (claims.get("typ") == "Bearer" and claims.get("azp") == self.client_id
-                    and claims["iss"] == self.issuer and claims["sub"] == self.subject
-                    and SCOPE in claims.get("scope","").split())
-        except (jwt.PyJWTError, OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError):
-            return False
+            if claims.get("typ") != "Bearer":
+                return reject("invalid_token_type")
+            if claims.get("azp") != self.client_id:
+                return reject("invalid_client")
+            if claims["iss"] != self.issuer:
+                return reject("invalid_issuer")
+            if claims["sub"] != self.subject:
+                return reject("invalid_subject")
+            if SCOPE not in claims.get("scope", "").split():
+                return reject("missing_scope")
+            return True
+        except jwt.InvalidSignatureError:
+            return reject("invalid_signature")
+        except jwt.ExpiredSignatureError:
+            return reject("expired_token")
+        except jwt.ImmatureSignatureError:
+            return reject("token_not_yet_valid")
+        except jwt.InvalidAudienceError:
+            return reject("invalid_audience")
+        except jwt.InvalidIssuerError:
+            return reject("invalid_issuer")
+        except jwt.MissingRequiredClaimError:
+            return reject("missing_claim")
+        except (jwt.PyJWTError, OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
+            return reject("invalid_token")
 
 
 def is_epub(row, link):
@@ -197,7 +238,11 @@ def handle(handler, problem):
     if origins and origins != [auth.resource.removesuffix("/mcp")]:
         return handler.reply({"error": "Browser origins are not supported"}, 403)
     headers = handler.headers.get_all("Authorization") or []
-    if len(headers) != 1 or not auth.authorized(headers[0]):
+    if len(headers) != 1:
+        authorized = reject("duplicate_authorization" if headers else "missing_authorization")
+    else:
+        authorized = auth.authorized(headers[0])
+    if not authorized:
         handler.send_response(401)
         metadata = auth.resource.removesuffix("/mcp") + METADATA[0]
         handler.send_header("WWW-Authenticate", f'Bearer resource_metadata="{metadata}", scope="{SCOPE}"')

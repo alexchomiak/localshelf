@@ -144,20 +144,70 @@ class Tests(unittest.TestCase):
         rejected(404,{})
         key=rsa.generate_private_key(public_exponent=65537,key_size=2048)
         jwk=json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
-        server.mcp=b.mcp_api.Keycloak(resource,issuer,"chatgpt","owner",
-            lambda:json.dumps({"keys":[dict(jwk,kid="fixture")]}))
+        config = dict(MCP_PUBLIC_URL=resource, MCP_KEYCLOAK_ISSUER=issuer,
+                      MCP_CLIENT_ID="chatgpt", MCP_ALLOWED_SUB="owner")
+        with patch.dict(os.environ, config, clear=True), b.listener("127.0.0.1", 0, self.path) as configured:
+            server.mcp = configured.mcp
+        def certs(req, timeout):
+            self.assertEqual(req.full_url, issuer + "/protocol/openid-connect/certs")
+            self.assertEqual(timeout, 6)
+            self.assertFalse(req.has_header("Authorization"))
+            if req.get_header("User-agent") != "LocalShelf/1.0":
+                raise urllib.error.HTTPError(req.full_url, 403, "private-error", {}, None)
+            return io.BytesIO(json.dumps({"keys":[dict(jwk,kid="fixture")]}).encode())
+        log = "localshelf.mcp.auth"
+        def diagnostic(reason):
+            self.assertEqual([r.getMessage() for r in captured.records],
+                             ["localshelf.mcp.auth reason=" + reason])
         for path in b.mcp_api.METADATA:
             self.assertEqual(send(path=path)[1]["resource"],resource)
-        self.assertIn("resource_metadata",rejected(401,{})["WWW-Authenticate"])
+        with self.assertLogs(log) as captured:
+            self.assertIn("resource_metadata",rejected(401,{})["WWW-Authenticate"])
+        diagnostic("missing_authorization")
         def auth(**overrides):
             claims=dict(iss=issuer,aud=[resource],exp=int(time.time())+90,iat=int(time.time()),
                         azp="chatgpt",typ="Bearer",sub="owner",scope="openid localshelf")
             token=jwt.encode(dict(claims,**overrides),key,algorithm="RS256",headers={"kid":"fixture"})
             return {"Authorization":"Bearer "+token}
-        for invalid in (dict(aud="other"),dict(iss="other"),dict(exp=1),dict(sub="other"),
-                        dict(azp="other"),dict(scope="openid"),dict(typ="ID")):
-            rejected(401,{},auth(**invalid))
         headers=auth()
+        # Exercise the real listener callback and urllib request construction offline.
+        with patch.object(b.http.OpenerDirector, "open", side_effect=certs):
+            with self.assertRaises(urllib.error.HTTPError):
+                b.read(b.client(), issuer + "/protocol/openid-connect/certs", timeout=6)
+            self.assertTrue(server.mcp.authorized(headers["Authorization"]))
+        for invalid, reason in [
+            (dict(aud="other"), "invalid_audience"), (dict(iss="other"), "invalid_issuer"),
+            (dict(exp=1), "expired_token"), (dict(sub="other"), "invalid_subject"),
+            (dict(azp="other"), "invalid_client"), (dict(scope="openid"), "missing_scope"),
+            (dict(typ="ID"), "invalid_token_type"), (dict(nbf=int(time.time())+600), "token_not_yet_valid"),
+        ]:
+            with self.assertLogs(log) as captured:
+                rejected(401,{},auth(**invalid))
+            diagnostic(reason)
+        wrong_key = rsa.generate_private_key(public_exponent=65537,key_size=2048)
+        invalid = jwt.encode({}, wrong_key, algorithm="RS256", headers={"kid":"fixture"})
+        with self.assertLogs(log) as captured:
+            rejected(401,{},{"Authorization":"Bearer "+invalid})
+        diagnostic("invalid_signature")
+        for failure, reason in [
+            (urllib.error.HTTPError("https://private.invalid",403,"private-error",{},None),
+             "jwks_http_error status=403"),
+            (TimeoutError("private-error"), "jwks_fetch_failed"),
+            (b"private-invalid-json", "jwks_invalid"),
+            (b'{"keys":[]}', "jwks_no_compatible_keys"),
+        ]:
+            server.mcp.keys.clear()
+            server.mcp.refresh_after = server.mcp.expires = 0
+            with patch.object(server.mcp, "fetch_keys") as fetch, self.assertLogs(log) as captured:
+                if isinstance(failure, Exception):
+                    fetch.side_effect = failure
+                else:
+                    fetch.return_value = failure
+                rejected(401,{},headers)
+            diagnostic(reason)
+        server.mcp.refresh_after = 0
+        with patch.object(b.http.OpenerDirector, "open", side_effect=certs):
+            self.assertTrue(server.mcp.authorized(headers["Authorization"]))
         rejected(403,{},dict(headers,Origin="https://other.example"))
         rejected(405,headers=headers)
         rejected(400,{},dict(headers,**{"MCP-Protocol-Version":"unknown"}))
