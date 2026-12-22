@@ -36,12 +36,12 @@ jobs:
           npm test
       - run: make image-test
       - name: Publish the tested amd64 image
-        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
         env:
           DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || 'latest' }}
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]

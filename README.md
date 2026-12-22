@@ -61,7 +61,7 @@ Copy the configured `localshelf.koplugin` directory into `/mnt/us/koreader/plugi
 
 ## GitHub Actions and Docker Hub
 
-Push this repo to your own GitHub repository with default branch `main`. Pushes to main and pull requests run tests and build without publishing. Set GitHub Actions variables `DOCKERHUB_USERNAME` and `DOCKERHUB_IMAGE` (for example `yourname/localshelf`), and the Actions secret `DOCKERHUB_TOKEN` with push permission. In **Actions → Test and publish Local Shelf → Run workflow**, choose main, enable **publish**, and choose a tag. The workflow pushes the tested Linux amd64 image and a second immutable-by-convention `sha-<12 characters>` tag. Pin a known working version for rollback. The Docker image includes the connector and built dashboard. Kindle files and deployment settings stay outside the image.
+Push this repo to your own GitHub repository with default branch `main`. Every push to `main` publishes `latest` and a commit-specific tag to Docker Hub after all tests and the image build pass. Pull requests only test and build. Set GitHub Actions variables `DOCKERHUB_USERNAME` and `DOCKERHUB_IMAGE` (for example `yourname/localshelf`), and the Actions secret `DOCKERHUB_TOKEN` with push permission. To publish manually from **Actions → Test and publish Local Shelf → Run workflow**, choose `main`, enable **publish**, and choose a tag. The workflow pushes the tested Linux amd64 image and a second immutable-by-convention `sha-<12 characters>` tag. Pin a known working version for rollback. The Docker image includes the connector and built dashboard. Kindle files and deployment settings stay outside the image.
 
 ## Interfaces
 
