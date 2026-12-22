@@ -1,4 +1,5 @@
 local t=package.loaded
+t.shelfcache={forget=function()end,clearRemote=function()end}
 local dialog,updated,flushed
 local ui={new=function(_,o)return o end,show=function(_,d)dialog=d end,close=function()dialog=nil end}
 for _,k in ipairs({"ui/uimanager","ui/widget/buttondialog","ui/widget/infomessage","ui/widget/confirmbox"}) do t[k]=ui end

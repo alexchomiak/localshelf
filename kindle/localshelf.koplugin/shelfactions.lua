@@ -67,6 +67,7 @@ function M.show(view,b)
             ok_text=label,
             ok_callback=function()
                 if not available(view,b) then return end
+                if remove then pcall(require("shelfcache").forget,b) end
                 local ok,saved=pcall(remove and offload or reset,b.path)
                 if not ok or not saved then
                     return info(remove and "Could not offload this book." or "Could not save reading progress.")

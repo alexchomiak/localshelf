@@ -2,6 +2,12 @@
 
 Request one ebook at a time from KOReader or the web dashboard. The standalone connector uses Prowlarr, qBittorrent and Calibre. No Readarr, author monitoring or RSS scans are required. Search includes configured Prowlarr indexers and an optional Z-Library connector. This is a single-household pilot, not a public multi-user service.
 
+## Startup and covers
+
+Local Shelf opens over the file browser once per launch. Use **⋮ → Open Local Shelf on startup** to turn this off. Starting directly in a book is still supported. Use **⋮ → Restart KOReader** and confirm to restart through KOReader. With startup enabled, dismiss **KOReader Restarted** to return to your shelf. The notice uses a one-time restart timestamp that expires after five minutes.
+
+Downloaded covers are cached as you browse. **⋮ → Cache covers for All** also saves covers of remote Calibre books and defaults to off. Disabling that option or signing out of Calibre clears remote thumbnails. Search thumbnails remain temporary. The shared JPEG cache is limited to 96 MiB in KOReader's `cache/localshelf` directory. Cover images are unencrypted. Remote catalog access still requires a Calibre connection.
+
 ## Managing downloaded books
 
 Long-press a downloaded cover or list row. **Clear progress** resets the local reading position and shows the book as unread in Local Shelf. Bookmarks, notes, highlights and reading statistics stay in place. **Offload** removes the local book file after confirmation and leaves Calibre and KOReader sidecars alone. Close the book first if it is open in the reader. Check that you have another copy before offloading a sideloaded book.

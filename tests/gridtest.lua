@@ -1,4 +1,5 @@
 local t=package.loaded
+t.shelfcache={forget=function()end,clearRemote=function()end}
 local opened,dialog,closed
 local noop=function()end
 local w,h=600,800

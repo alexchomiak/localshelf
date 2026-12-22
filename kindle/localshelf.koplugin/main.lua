@@ -10,7 +10,9 @@ local P=require("ui/widget/container/widgetcontainer"):extend{name="localshelf",
 local result="/mnt/us/koreader/plugins/localshelf.koplugin/.result"
 local enabled="/mnt/us/koreader/plugins/localshelf.koplugin/.auto"
 local lfs=require("libs/libkoreader-lfs")
-local pid,active,scheduled
+local pid,active,scheduled,started
+local startup="localshelf_startup"
+local restart="localshelf_restart_time"
 local A=require("shelfaccount")
 local function info(t) UI:show(Info:new{text=t}) end
 local function stop()
@@ -58,6 +60,32 @@ function P:init()
     self.ui.menu:registerToMainMenu(self)
     active=lfs.attributes(enabled)~=nil
     self:onNetworkConnected()
+    -- KOReader creates a new plugin instance on every reader/file manager switch.
+    if started then return end
+    started=true
+    local stamp=G_reader_settings:readSetting(restart)
+    if stamp then G_reader_settings:delSetting(restart) end
+    local age=type(stamp)=="number" and os.time()-stamp
+    local restarted=age and age>=0 and age<300
+    local normal=not self.ui.view and G_reader_settings:readSetting("start_with","filemanager")=="filemanager"
+    if G_reader_settings:readSetting(startup)~=false and (normal or restarted) then
+        UI:nextTick(function()
+            if UI:isWidgetShown(self.ui) then self:shelf(restarted) end
+        end)
+    end
+end
+function P:onRestart()
+    G_reader_settings:saveSetting(restart,os.time())
+end
+function P:restart(view)
+    local Confirm=require("ui/widget/confirmbox")
+    UI:show(Confirm:new{text="Restart KOReader now?",ok_text="Restart",ok_callback=function()
+        if view.closed then return end
+        stop()
+        UI:close(view)
+        self:onRestart()
+        UI:broadcastEvent(require("ui/event"):new("Restart"))
+    end})
 end
 function P:onNetworkConnected()
     if active and not pid and not A.busy() then
@@ -76,7 +104,7 @@ local function show(title,items)
     menu.close_callback=function() UI:close(menu) end
     UI:show(menu)
 end
-function P:shelf()
+function P:shelf(restarted)
     if self.opening then return end
     self.opening=true
     local loading=Info:new{text="Loading library…",dismissable=false}
@@ -88,7 +116,15 @@ function P:shelf()
         end)
         self.opening=nil
         UI:close(loading)
-        if ok then UI:show(view,"ui") else
+        if ok then
+            UI:show(view,"ui")
+            if restarted then
+                local dialog
+                dialog=require("ui/widget/buttondialog"):new{title="KOReader Restarted",modal=true,
+                    buttons={{{text="Dismiss",callback=function() UI:close(dialog) end}}}}
+                UI:show(dialog)
+            end
+        else
             info("Library could not open. Use the File Browser.")
         end
     end)
@@ -127,6 +163,23 @@ function P:more(view)
         table.insert(choices,2,{text="Change OPDS login",callback=function() A.login(view) end})
     end
     local sections={{text="LocalShelf",bold=true,select_enabled=false}}
+    if Device:canRestart() then
+        sections[#sections+1]={text="Restart KOReader",callback=function() self:restart(view) end}
+    end
+    local auto=G_reader_settings:readSetting(startup)~=false
+    sections[#sections+1]={text="Open Local Shelf on startup · "..(auto and "On" or "Off"),callback=function()
+        G_reader_settings:saveSetting(startup,not auto)
+        info(auto and "Local Shelf startup disabled." or "Local Shelf will open on startup.")
+    end}
+    local cache=require("shelfcache")
+    local enabled=cache.enabled()
+    sections[#sections+1]={text="Cache covers for All · "..(enabled and "On" or "Off"),callback=function()
+        cache.setEnabled(not enabled)
+        view:release()
+        view:selectBooks()
+        view:refresh()
+        info(enabled and "Remote cover cache disabled." or "Covers in All will be cached as you browse.")
+    end}
     for _,item in ipairs(require("shelfdiscover").settings(view)) do
         sections[#sections+1]=item
     end

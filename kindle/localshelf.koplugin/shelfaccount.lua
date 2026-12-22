@@ -2,6 +2,7 @@ local UI=require("ui/uimanager")
 local Info=require("ui/widget/infomessage")
 local util=require("ffi/util")
 local S=require("shelfsync")
+local Cache=require("shelfcache")
 local Catalog=require("shelfcatalog")
 local Login=require("shelflogin")
 local A={}
@@ -72,7 +73,14 @@ function A.covers(view)
     local list={}
     for i=(view.page-1)*view.per+1,math.min(view.page*view.per,#view.selected) do
         local b=view.selected[i]
-        if b.remote and (view.results and b.cover_id or b.thumb) then list[#list+1]=b end
+        if b.remote and (view.results and b.cover_id or b.thumb) then
+            if not view.results then
+                local ok,file=pcall(Cache.lookup,b)
+                b.picture=ok and file or nil
+                b.cached=b.picture~=nil
+            end
+            if not b.picture then list[#list+1]=b end
+        end
     end
     if #list==0 then return end
     local dir=workspace()
@@ -169,6 +177,7 @@ end
 function A.logout(view)
     A.cancel()
     token,library=nil,nil
+    pcall(Cache.clearRemote)
     if not Login.forget() then info("Could not delete the saved login.") end
     A.apply(view,false)
 end
@@ -188,6 +197,7 @@ local function refresh(view,auth,remember,replace)
     work(view,"Loading catalog…",function(dir)
         return Catalog.scan(function(url) return Catalog.feed(dir,auth,url) end)
     end,function(result)
+        if replace then pcall(Cache.clearRemote) end
         token,library=auth,result
         A.apply(view,true)
         if replace and not Login.forget() then info("Could not remove the previous login.") end

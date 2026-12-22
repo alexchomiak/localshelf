@@ -9,6 +9,7 @@ local Font = require("ui/font")
 local Image = require("ui/widget/imagewidget")
 local BB = require("ffi/blitbuffer")
 local BookList = require("ui/widget/booklist")
+local Cache = require("shelfcache")
 local BookInfo = require("apps/filemanager/filemanagerbookinfo")
 local History = require("readhistory")
 local floor, min, max = math.floor, math.min, math.max
@@ -148,20 +149,41 @@ function View:cover(b,w,h)
     local key=b.path or b.uuid
     if self.images[key]==nil then
         local ok,img=pcall(function()
-            local cover
-            if b.remote then
-                cover=require("ui/renderimage"):renderImageFile(b.picture,false)
-            else
-                cover=BookInfo:getCoverImage(self.owner.document,b.path)
+            local cover,cached
+            if not b.remote then
+                local ok,file=pcall(Cache.lookup,b)
+                if ok then cached=file end
+            elseif b.cached then
+                cached=b.picture
             end
-            if not cover then return false end
+            if cached then
+                local ok,image=pcall(function() return require("ui/renderimage"):renderImageFile(cached,false) end)
+                if ok then cover=image end
+                if not cover then
+                    pcall(Cache.forget,b)
+                    if b.remote then
+                        b.picture,b.cached=nil,nil
+                        self.account.covers(self)
+                        return
+                    end
+                end
+            end
+            if not cover then
+                if b.remote then
+                    cover=require("ui/renderimage"):renderImageFile(b.picture,false)
+                else
+                    cover=BookInfo:getCoverImage(self.owner.document,b.path)
+                end
+                if not cover then return false end
+                if not self.results then pcall(Cache.store,b,cover) end
+            end
             local factor=min(w/cover:getWidth(),h/cover:getHeight())
             local image=Image:new{image=cover,width=max(1,floor(cover:getWidth()*factor)),
                 height=max(1,floor(cover:getHeight()*factor)),image_disposable=true,dithered=true}
             image:getSize()
             return image
         end)
-        self.images[key]=ok and img or false
+        if not (b.remote and not b.picture) then self.images[key]=ok and img or false end
     end
     return self.images[key]
 end
