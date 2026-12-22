@@ -36,19 +36,37 @@ jobs:
           npm test
       - run: make image-test
       - name: Publish the tested amd64 image
-        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
+        if: >-
+          success() &&
+          ((github.ref == 'refs/heads/main' &&
+            (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))) ||
+           (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.actor != 'dependabot[bot]' &&
+            github.event.pull_request.user.login != 'dependabot[bot]'))
         env:
           DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           TAG: ${{ inputs.tag || 'latest' }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]
+            slug=$(printf '%s' "$GITHUB_HEAD_REF" | LC_ALL=C sed -E 's/[^A-Za-z0-9_.-]+/-/g; s/^[.-]+//')
+            suffix="-pr-$PR_NUMBER"
+            slug=${slug:-branch}
+            TAG="${slug:0:$((128 - ${#suffix}))}$suffix"
+            tags=("$TAG")
+          else
+            tags=("$TAG" "sha-${GITHUB_SHA:0:12}")
+          fi
           [[ "$TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]
           [[ "$IMAGE" =~ ^[a-z0-9_-]+/[a-z0-9_.-]+$ ]]
           printf '%s' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
           trap 'docker logout' EXIT
-          for name in "$TAG" "sha-${GITHUB_SHA:0:12}"; do
+          for name in "${tags[@]}"; do
             docker tag localshelf:local-test "docker.io/$IMAGE:$name"
             docker push "docker.io/$IMAGE:$name"
           done
