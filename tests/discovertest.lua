@@ -1,5 +1,5 @@
 local t=package.loaded
-local dialog,route,opened
+local dialog,route,opened,query
 local ui={}
 t["ui/widget/checkbutton"]=ui
 local status="200ok"
@@ -26,6 +26,7 @@ function ui:new(d)d.addWidget=function(self,w) self.check=w end d.switchItemTabl
 for _,name in ipairs({"ui/uimanager","ui/widget/infomessage","ui/widget/inputdialog","ui/widget/menu","ui/widget/confirmbox"})do t[name]=ui end
 t.device={screen={getWidth=function()return 600 end}}
 t.rapidjson={encode=function(a)
+    query=a.query
     route=a.cursor and "second" or a.mode or a.id and "request" or "requests"
     return "{}" end,
     decode=function()
@@ -92,13 +93,21 @@ assert(not stored)
 status="200ok"
 restart()
 enter(true)
-local function request()
+local function request(browse)
     D.open(view)
     assert(dialog.title:find("Add Book"))
-    dialog.test="Sample"
+    dialog.test="The Multiplier Mindset"
     dialog.buttons[1][2].callback()
-    local titles=dialog
-    titles.choose(titles.books[1])
+    assert(route=="options" and query=="The Multiplier Mindset" and dialog.browse)
+    local original,titles=dialog,dialog
+    if browse then
+        table.remove(scheduled,1)()
+        original.browse()
+        titles=dialog
+        assert(route=="books" and query=="The Multiplier Mindset")
+        titles.choose(titles.books[1])
+        assert(query=="Test Author" and not dialog.browse)
+    end
     local grid=dialog
     assert(route=="options" and grid.books[1].source=="Prowlarr")
     assert(grid.books[1].kind=="PDF" and grid.books[1].sizeText=="1.0 MiB")
@@ -108,16 +117,16 @@ local function request()
     assert(dialog.ok_text=="Request" and dialog.text:find("Z%-Library") and dialog.text:find("Test.epub"))
     dialog.ok_callback()
     assert(route=="request" and grid.step==1 and not grid.closed)
-    return grid,titles
+    return grid,titles,original
 end
-local grid,titles=request()
+local grid,titles,original=request(true)
 for i,state in ipairs({"downloading","importing","imported"}) do
     phase=state
     assert(not opened)
     table.remove(scheduled,1)()
     assert(grid.step==i+1)
 end
-assert(opened and grid.closed and titles.closed)
+assert(opened and grid.closed and titles.closed and original.closed)
 opened=false
 grid,titles=request()
 grid.background()
