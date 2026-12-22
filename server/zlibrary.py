@@ -2,6 +2,7 @@
 See SHELFBRIDGE-LICENSE. Use only for material authorized for download.
 """
 from html.parser import HTMLParser
+from http.cookies import SimpleCookie
 import json
 import re
 import time
@@ -42,19 +43,58 @@ class Cards(HTMLParser):
             self.card = None
 
 
+class AccountHeaders(http.BaseHandler):
+    # Run after HTTPCookieProcessor so only cookies valid for this request qualify.
+    handler_order = 550
+
+    def __init__(self, base):
+        self.prefix = base + "/eapi/"
+
+    def https_request(self, request):
+        if request.full_url.startswith(self.prefix):
+            cookies = SimpleCookie(request.get_header("Cookie", ""))
+            for name in ("remix_userid", "remix_userkey"):
+                if name not in cookies:
+                    raise ValueError("Login rejected")
+                request.add_unredirected_header(name.replace("_", "-"), cookies[name].value)
+        return request
+
+
 class ZLibrary:
     def __init__(self, base, opener, read, credentials=None):
         self.base, self.opener, self.read = base, opener, read
         self.credentials = credentials
 
+    def api_request(self, client, path, form=None):
+        address = self.base + path
+        for attempt in range(2):
+            try:
+                body = self.read(client, address, form, {"User-Agent": "LocalShelf/1.0"})
+                return json.loads(body)
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    # Replay only a method-preserving redirect to this exact URL.
+                    location = exc.headers.get("Location")
+                    if (attempt == 0 and exc.code in (307, 308) and location
+                            and url.urljoin(address, location) == address):
+                        continue
+                    raise
+
     def session(self):
         client = self.opener()
         if self.credentials:
+            client.add_handler(AccountHeaders(self.base))
             email, password = self.credentials
-            response = json.loads(self.read(client, self.base + "/rpc.php",
-                dict(email=email, password=password, action="login", gg_json_mode="1"),
-                {"X-Requested-With":"XMLHttpRequest"}))
-            if response.get("errors") or not response.get("response", {}).get("user_id"):
+            response = self.api_request(client, "/rpc.php", {
+                "action": "login", "email": email, "password": password,
+                "site_mode": "books", "gg_json_mode": "1", "isSingleLogin": "1",
+                "isModal": "true", "redirectUrl": "",
+            })
+            result = response.get("response")
+            if response.get("errors") or not isinstance(result, dict) or result.get("validationError"):
+                raise ValueError("Login rejected")
+            profile = self.api_request(client, "/eapi/user/profile")
+            if profile.get("success") != 1 or not isinstance(profile.get("user"), dict):
                 raise ValueError("Login rejected")
         return client
 
@@ -76,8 +116,11 @@ class ZLibrary:
         seen = set()
         for page in range(1, 101):
             if self.credentials:
-                payload = json.loads(self.read(client, self.base + "/eapi/book/search",
-                                               dict(message=query, limit=25, page=page)))
+                form = url.urlencode({"message": query, "page": page, "limit": 25,
+                                      "extensions[]": ["epub", "pdf"]}, doseq=True).encode()
+                payload = self.api_request(client, "/eapi/book/search", form)
+                if payload.get("success") != 1 or not isinstance(payload.get("books"), list):
+                    raise ValueError("Search rejected")
                 books = payload["books"]
             else:
                 path = self.base + "/s/" + url.quote(query, safe="") + "?page=" + str(page)
@@ -106,8 +149,13 @@ class ZLibrary:
                 return
             if rows:
                 yield rows
-            if self.credentials and len(books) < 25:
-                return
+            if self.credentials:
+                pagination = payload.get("pagination") or {}
+                if "next" in pagination:
+                    if not pagination["next"]:
+                        return
+                elif len(books) < 25:
+                    return
             time.sleep(0.5)
         raise ValueError("Page limit reached")
 

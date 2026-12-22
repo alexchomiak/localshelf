@@ -150,7 +150,7 @@ def search_failure(exc):
         return "Timed out"
     if isinstance(exc, urllib.error.URLError):
         return "Connection failed"
-    if isinstance(exc, ValueError) and str(exc) in ("Browser check required", "Login rejected"):
+    if isinstance(exc, ValueError) and str(exc) in ("Browser check required", "Login rejected", "Search rejected"):
         return str(exc)
     return "Unexpected response"
 

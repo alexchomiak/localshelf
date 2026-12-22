@@ -1,4 +1,5 @@
 import io
+from email.message import Message
 import json
 import os
 import shutil
@@ -404,9 +405,57 @@ class Tests(unittest.TestCase):
             self.assertEqual(read.call_count,1)
 
     def test_provider_api(self):
-        records = iter([b'{"response":{"user_id":1}}',b'{"books":[{"id":1,"title":"Test","extension":"pdf","filesize":10}]}'])
-        provider=b.ZLibrary("https://fixture.example",b.client,lambda *args:next(records),("user","fixture"))
+        base = "https://fixture.example"
+        calls = []
+        class Fixture(urllib.request.BaseHandler):
+            handler_order = 100
+            def https_open(self, req):
+                calls.append(req)
+                headers = Message()
+                if len(calls) == 1:
+                    headers["Location"] = base+"/rpc.php"
+                    headers["Set-Cookie"] = "session=fixture; Secure; Path=/"
+                    code, data = 307, {}
+                elif len(calls) == 2:
+                    headers["Set-Cookie"] = "remix_userid=1; Secure; Path=/"
+                    headers["Set-Cookie"] = "remix_userkey=sample; Secure; Path=/"
+                    code, data = 200, {"response":{}}
+                elif len(calls) == 3:
+                    code, data = 200, {"success":1, "user":{"id":1}}
+                else:
+                    code, data = 200, {"success":1, "pagination":{"next":False},
+                                      "books":[{"id":1,"title":"Test","extension":"pdf","filesize":10}]}
+                res = urllib.response.addinfourl(io.BytesIO(json.dumps(data).encode()),headers,req.full_url,code)
+                res.msg = "fixture"
+                return res
+
+        client = b.client()
+        client.add_handler(Fixture())
+        provider=b.ZLibrary(base,lambda:client,b.read,("user","fixture"))
         self.assertEqual(list(provider.pages("Test"))[0][0][1],("1","pdf"))
+        self.assertEqual([r.selector for r in calls],
+                         ["/rpc.php","/rpc.php","/eapi/user/profile","/eapi/book/search"])
+        self.assertEqual(calls[0].data,calls[1].data)
+        self.assertEqual(calls[1].get_header("Cookie"),"session=fixture")
+        for req in calls[2:]:
+            self.assertEqual(req.get_header("Remix-userid"),"1")
+            self.assertEqual(req.get_header("Remix-userkey"),"sample")
+        self.assertEqual(b.url.parse_qs(calls[-1].data.decode())["extensions[]"],["epub","pdf"])
+        client.open(base+"/other").close()
+        self.assertIsNone(calls[-1].get_header("Remix-userkey"))
+
+    def test_provider_rejects_redirect_and_failed_profile(self):
+        base="https://fixture.example"
+        for target in ("https://other.example/rpc.php",base+"/other","http://fixture.example/rpc.php"):
+            error=urllib.error.HTTPError(base+"/rpc.php",307,"redirect",{"Location":target},None)
+            with patch.object(b,"read",side_effect=error) as read:
+                with self.assertRaises(urllib.error.HTTPError):
+                    b.ZLibrary(base,b.client,read,("user","fixture")).session()
+                self.assertEqual(read.call_count,1)
+        with patch.object(b,"read",side_effect=[b'{"response":{}}',b'{"success":0}']) as read:
+            with self.assertRaisesRegex(ValueError,"Login rejected"):
+                list(b.ZLibrary(base,b.client,read,("user","fixture")).pages("Test"))
+            self.assertEqual(read.call_count,2)
 
     def test_provider(self):
         fixture=b'<z-bookcard id="11" extension="epub"><h3>My Title</h3></z-bookcard>'
