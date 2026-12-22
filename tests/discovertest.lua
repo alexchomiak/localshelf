@@ -1,12 +1,22 @@
 local t=package.loaded
 local dialog,route,opened
 local ui={}
+t["ui/widget/checkbutton"]=ui
+local status="200ok"
+local stored,origin
+t.shelflogin={discover=function(host)
+    return {
+        read=function() if origin==host then return stored end end,
+        save=function(value) stored,origin=value,host return true end,
+        forget=function() stored,origin=nil,nil return true end,
+    }
+end}
 local scheduled={}
 function ui:scheduleIn(_,fn) scheduled[#scheduled+1]=fn end
 function ui:show(d)dialog=d end
 function ui:close()end
 function ui:nextTick(fn)fn()end
-function ui:new(d)d.switchItemTable=function(self,title,rows)self.title=title self.item_table=rows end d.getInputText=function()return d.test end d.onShowKeyboard=function()end return d end
+function ui:new(d)d.addWidget=function(self,w) self.check=w end d.switchItemTable=function(self,title,rows)self.title=title self.item_table=rows end d.getInputText=function()return d.test end d.onShowKeyboard=function()end return d end
 for _,name in ipairs({"ui/uimanager","ui/widget/infomessage","ui/widget/inputdialog","ui/widget/menu","ui/widget/confirmbox"})do t[name]=ui end
 t.device={screen={getWidth=function()return 600 end}}
 t.rapidjson={encode=function(a)
@@ -23,7 +33,7 @@ io.popen=function(cmd)
     assert(cmd:find("https://shelf.test/discover/api/",1,true) and not cmd:find("fakefake",1,true))
     return {write=function()end,close=function()end}
 end
-io.open=function()return {read=function()return "200ok" end,close=function()end}end
+io.open=function()return {read=function()return status end,close=function()end}end
 local saved
 G_reader_settings={readSetting=function() return saved end,saveSetting=function(_,_,s) saved=s end}
 t.shelfconfig={discover="discover.example.org"}
@@ -37,9 +47,41 @@ D.open(view)
 dialog.test="shelf.test"
 dialog.buttons[1][2].callback()
 assert(saved=="shelf.test")
-assert(dialog.text_type=="password")
-dialog.test=string.rep("fake",8)
-dialog.buttons[1][2].callback()
+local function enter(remember)
+    assert(dialog.text_type=="password" and not dialog.check.checked)
+    dialog.check.checked=remember
+    dialog.test=string.rep("fake",8)
+    dialog.buttons[1][2].callback()
+end
+local function restart()
+    t.shelfdiscover=nil
+    D=require("shelfdiscover")
+    D.open(view)
+end
+status="401ok"
+enter(true)
+assert(not stored and dialog.text:find("rejected"))
+status="200ok"
+restart()
+enter(false)
+assert(not stored)
+restart()
+enter(true)
+assert(stored and origin=="shelf.test")
+restart()
+assert(dialog.item_table[4].text=="Sign out and forget key")
+dialog.item_table[4].callback()
+assert(not stored)
+restart()
+enter(true)
+restart()
+status="401ok"
+dialog.item_table[2].callback()
+assert(not stored)
+status="200ok"
+restart()
+enter(true)
+restart()
 dialog.item_table[1].callback()
 dialog.test="Sample"
 dialog.buttons[1][2].callback()
@@ -63,5 +105,5 @@ D.open(view)
 dialog.item_table[3].callback()
 dialog.test="new.test"
 dialog.buttons[1][2].callback()
-assert(saved=="new.test" and dialog.text_type=="password")
+assert(not stored and saved=="new.test" and dialog.text_type=="password")
 print("Passed Discover session, search, explicit confirmation and import refresh")

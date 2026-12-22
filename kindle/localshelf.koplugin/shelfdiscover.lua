@@ -1,4 +1,4 @@
--- Dedicated session token. Never send OPDS credentials to the connector.
+-- Dedicated Discover key. Never send OPDS credentials to the connector.
 local UI=require("ui/uimanager")
 local Info=require("ui/widget/infomessage")
 local Input=require("ui/widget/inputdialog")
@@ -6,7 +6,14 @@ local Menu=require("ui/widget/menu")
 local Confirm=require("ui/widget/confirmbox")
 local json=require("rapidjson")
 local D={}
+local Login=require("shelflogin")
 local token
+local watched={}
+local function disconnect(view)
+    token=nil
+    watched={}
+    view.watching=nil
+end
 local setting="localshelf_discover_host"
 local function validHost(s)
     if type(s)~="string" or #s>253 or not s:match("^[A-Za-z0-9.-]+$")
@@ -27,11 +34,12 @@ local function menu(title,items,finish)
     return m
 end
 local function prompt(title,masked,nextfn,changeHost,initial)
-    local dlg
+    local dlg,remember
     local function submit()
         local s=dlg:getInputText()
+        local save=remember and remember.checked
         UI:close(dlg)
-        UI:nextTick(function() nextfn(s) end)
+        UI:nextTick(function() nextfn(s,save) end)
     end
     local buttons={{{text="Cancel",callback=function() UI:close(dlg) end},
         {text=masked and "Connect" or initial and "Save" or "Search",is_enter_default=true,callback=submit}}}
@@ -42,14 +50,20 @@ local function prompt(title,masked,nextfn,changeHost,initial)
         end}}
     end
     dlg=Input:new{title=title,input=initial or "",text_type=masked and "password" or nil,buttons=buttons}
+    if masked then
+        remember=require("ui/widget/checkbutton"):new{
+            text="Remember me on this Kindle",checked=false,parent=dlg}
+        dlg:addWidget(remember)
+    end
     UI:show(dlg)
     dlg:onShowKeyboard()
 end
-local function post(view,route,args,done,background,failed)
-    local current=token
-    if not token then return info("Connect to Discover first.") end
+local function post(view,route,args,done,background,failed,candidate)
+    local current,server=token,host
+    local key=candidate or current
+    if not key then return info("Connect to Discover first.") end
     view.account.work(view,route=="search" and "Searching…" or "Checking requests…",function(dir)
-        local base="https://"..host.."/discover/api/"
+        local base="https://"..server.."/discover/api/"
         local file=dir.."/feed"
         -- Encode payload and send authorization via stdin, never as command arguments.
         local body=json.encode(args)
@@ -58,7 +72,7 @@ local function post(view,route,args,done,background,failed)
             .." -H 'Content-Type: application/json' -o "..file.." -w '%{http_code}' -- "..base..route
             .." >"..dir.."/status && echo ok >>"..dir.."/status"
         local p=assert(io.popen(cmd,"w"))
-        p:write('header = "Authorization: Bearer '..token..'"\n')
+        p:write('header = "Authorization: Bearer '..key..'"\n')
         p:write('data = "'..body:gsub('\\','\\\\'):gsub('"','\\"')..'"\n')
         p:close()
         local f=assert(io.open(dir.."/status","rb"))
@@ -71,8 +85,13 @@ local function post(view,route,args,done,background,failed)
         r:close()
         return json.decode(data)
     end,function(r)
-        if current~=token then return end
-        if r.reset then token=nil end
+        if current~=token or server~=host then return end
+        if r.reset and not candidate then
+            disconnect(view)
+            if not Login.discover(host).forget() then
+                return info("Key rejected. Could not remove the stored key.")
+            end
+        end
         if r.error then if failed and not r.reset then return failed() end return info(r.error) end
         done(r)
     end,background,failed)
@@ -92,7 +111,6 @@ local function requests(view)
         menu("Requests · tap imported to refresh All",rows)
     end)
 end
-local watched={}
 local function watch(view,id)
     if not id then return end
     watched[id]=true
@@ -212,8 +230,12 @@ local function changeServer(view)
         if not validHost(s) or s:lower()=="discover.example.org" then
             return info("Enter a DNS hostname without a scheme, port or path.")
         end
-        watched={}
-        token=nil
+        if s:lower()~=host then
+            if not Login.discover(host).forget() then
+                return info("Could not forget the saved key. Server unchanged.")
+            end
+            disconnect(view)
+        end
         host=s:lower()
         G_reader_settings:saveSetting(setting,host)
         D.open(view)
@@ -221,18 +243,34 @@ local function changeServer(view)
 end
 function D.open(view)
     if host=="discover.example.org" or not validHost(host) then return changeServer(view) end
+    local storage=Login.discover(host)
+    if not token then token=storage.read() end
     if not token then
-        return prompt("Kindle API key · session only\n"..host,true,function(s)
+        return prompt("Kindle API key\n"..host,true,function(s,remember)
             if #s<24 or #s>128 or not s:match("^[%w_-]+$") then return info("Enter your Kindle API key from Connections.") end
-            token=s
-            D.open(view)
+            -- Only persist a key after a successful authenticated, read-only request.
+            post(view,"requests",{limit=1},function(result)
+                if type(result.items)~="table" then return info("Unexpected Discover response.") end
+                token=s
+                local saved=remember and storage.save(s)
+                D.open(view)
+                if remember and not saved then
+                    info("Private storage unavailable. Connected for this session only.")
+                end
+            end,false,nil,s)
         end,function() changeServer(view) end)
     end
     menu("Discover",{
         {text="Search books",callback=function() search(view) end},
         {text="My requests",callback=function() requests(view) end},
         {text="Change server · "..host,callback=function() changeServer(view) end},
-        {text="Disconnect Discover",callback=function() token=nil watched={} end},
+        {text="Sign out and forget key",callback=function()
+            disconnect(view)
+            if not storage.forget() then
+                return info("Signed out, but the saved key could not be removed.")
+            end
+            info("Signed out of Discover. Key forgotten on this Kindle.")
+        end},
     })
 end
 return D
