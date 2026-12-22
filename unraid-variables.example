@@ -1,6 +1,11 @@
 # Variable names for Unraid. Set private values directly in masked fields.
 TLS_ENABLED=false
 ADMIN_PASSWORD=
+# Optional Keycloak OAuth, all blank disables /mcp. See SKYDIVE-MCP.md.
+MCP_PUBLIC_URL=
+MCP_KEYCLOAK_ISSUER=
+MCP_CLIENT_ID=
+MCP_ALLOWED_SUB=
 # Private HTTP examples only. Verify the IP and host ports in Unraid.
 PROWLARR_URL=http://192.168.0.37:9696
 PROWLARR_API_KEY=

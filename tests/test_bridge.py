@@ -69,6 +69,104 @@ class Tests(unittest.TestCase):
         self.s = b.Shelf(self.api,self.path,self.path)
         self.id = self.s.search("Orchard")["items"][0]["id"]
 
+    def test_mcp_tools(self):
+        def rpc(method, params=None):
+            return b.mcp_api.rpc(dict(jsonrpc="2.0",id=1,method=method,params=params or {}),self.s,b.Problem)
+        def call(name,**args):
+            return rpc("tools/call",dict(name=name,arguments=args))
+        tools=rpc("tools/list")["result"]["tools"]
+        self.assertEqual(len(tools),5)
+        self.assertEqual([t["name"] for t in tools if not t["annotations"]["readOnlyHint"]],["request_book"])
+        self.assertEqual(rpc("unsupported")["error"]["code"],-32601)
+        self.assertEqual(call("delete")["error"]["code"],-32602)
+        self.assertEqual(call("list_book_options",query="Test",cursor="a"*32)["error"]["code"],-32602)
+        self.assertEqual(call("request_book",option_id="https://example.org/file")["error"]["code"],-32602)
+        self.assertTrue(call("request_book",option_id=self.id)["result"]["isError"])
+        self.assertFalse(self.api.tags)
+        with patch.object(b,"read",return_value=b'{"docs":[{"title":"Test","author_name":["Sample"]}]}'):
+            self.assertEqual(call("search_books",query="Test")["result"]["structuredContent"]["items"][0]["query"],"Test Sample")
+        class Direct:
+            base="https://fixture.example"
+            def pages(self,term):
+                yield [({"title":"PDF","format":"pdf","guid":"pdf"},("11","pdf")),
+                       ({"title":"Direct","format":"epub","guid":"epub"},("12","epub"))]
+        self.api.zlib=Direct()
+        rows=[({"title":title,"size":42},"magnet:?xt=urn:btih:PRIVATE"+str(i)) for i,title in
+              enumerate(["Unknown","Book [PDF]","Book EPUB + MOBI","Book.epub.pdf","Book EPUB AZW3"])]
+        rows.extend([({"title":"Book [EPUB]","size":42,"guid":"epub"+str(i)},"magnet:?xt=urn:btih:PRIVATE")
+                     for i in range(65)])
+        self.api.search=lambda term:rows
+        batch=call("list_book_options",query="Test")["result"]["structuredContent"]
+        items=[]
+        for _ in range(10):
+            items.extend(batch["items"])
+            if not batch["more"]:
+                break
+            batch=call("list_book_options",cursor=batch["cursor"])["result"]["structuredContent"]
+        self.assertEqual(len(items),66)
+        self.assertTrue(all(item["format"]=="epub" for item in items))
+        self.assertNotIn("PRIVATE",str(items))
+        self.assertNotIn("cursor",batch)
+        option=next(row["id"] for row in items if row["source"]=="Prowlarr")
+        self.assertIsNone(b.mcp_api.rpc(dict(jsonrpc="2.0",method="tools/call",
+                          params=dict(name="request_book",arguments=dict(option_id=option))),self.s,b.Problem))
+        self.assertFalse(self.api.tags)
+        request=call("request_book",option_id=option)["result"]["structuredContent"]
+        self.assertEqual(request["status"],"queued")
+        self.assertEqual(call("request_book",option_id=option)["result"]["structuredContent"],request)
+        self.assertEqual(len(self.api.tags),1)
+        self.assertEqual(call("get_request",request_id=request["id"])["result"]["structuredContent"]["status"],"queued")
+        # An indexer can mislabel a PDF. Enforce the import rule even after restart.
+        (self.path/"test.pdf").write_bytes(b"%PDF-1.4\n%%EOF")
+        self.s=b.Shelf(self.api,self.path,self.path)
+        with patch.object(self.api,"transfers",return_value=[dict(tags=self.api.tags[0],progress=1,
+                         state="stalledUP",content_path="/data/books/test.pdf")]):
+            self.s.poll()
+        self.assertIn("requires EPUB",self.s.jobs()["items"][0]["note"])
+        self.assertEqual(self.api.imports,0)
+
+    def check_mcp_https(self,server,trust):
+        import time
+        import jwt
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        base=f"https://127.0.0.1:{server.server_port}"
+        resource,issuer=base+"/mcp","https://fixture.example/realms/test"
+        def send(payload=None,headers=None,path="/mcp"):
+            request=urllib.request.Request(base+path,headers={"Content-Type":"application/json",**(headers or {})},
+                                            data=json.dumps(payload).encode() if payload is not None else None)
+            with urllib.request.urlopen(request,context=trust,timeout=5) as response:
+                return response.status,json.load(response) if response.status==200 else None
+        def rejected(code,*args,**kwargs):
+            with self.assertRaises(urllib.error.HTTPError) as exc:
+                send(*args,**kwargs)
+            self.assertEqual(exc.exception.code,code)
+            return exc.exception.headers
+        rejected(404,{})
+        key=rsa.generate_private_key(public_exponent=65537,key_size=2048)
+        jwk=json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+        server.mcp=b.mcp_api.Keycloak(resource,issuer,"chatgpt","owner",
+            lambda:json.dumps({"keys":[dict(jwk,kid="fixture")]}))
+        for path in b.mcp_api.METADATA:
+            self.assertEqual(send(path=path)[1]["resource"],resource)
+        self.assertIn("resource_metadata",rejected(401,{})["WWW-Authenticate"])
+        def auth(**overrides):
+            claims=dict(iss=issuer,aud=[resource],exp=int(time.time())+90,iat=int(time.time()),
+                        azp="chatgpt",typ="Bearer",sub="owner",scope="openid localshelf")
+            token=jwt.encode(dict(claims,**overrides),key,algorithm="RS256",headers={"kid":"fixture"})
+            return {"Authorization":"Bearer "+token}
+        for invalid in (dict(aud="other"),dict(iss="other"),dict(exp=1),dict(sub="other"),
+                        dict(azp="other"),dict(scope="openid"),dict(typ="ID")):
+            rejected(401,{},auth(**invalid))
+        headers=auth()
+        rejected(403,{},dict(headers,Origin="https://other.example"))
+        rejected(405,headers=headers)
+        rejected(400,{},dict(headers,**{"MCP-Protocol-Version":"unknown"}))
+        msg=dict(jsonrpc="2.0",id="init",method="initialize",params={"protocolVersion":"2025-11-25"})
+        self.assertEqual(send(msg,headers)[1]["result"]["protocolVersion"],"2025-11-25")
+        self.assertEqual(send(dict(jsonrpc="2.0",method="notifications/initialized"),headers)[0],202)
+        self.assertEqual(len(send(dict(msg,method="tools/list",params={}),headers)[1]["result"]["tools"]),5)
+        rejected(401,{},headers,"/discover/api/dashboard")
+
     def test_tls_defaults(self):
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(FileNotFoundError):
@@ -123,6 +221,7 @@ class Tests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         trust=ssl.create_default_context(cafile=str(cert))
+        self.check_mcp_https(server,trust)
         session="Bearer "+server.auth.login("fixture-password")
         def call(action,payload,auth=session):
             req=urllib.request.Request("https://127.0.0.1:%d/discover/api/"%server.server_port+action,
@@ -883,7 +982,7 @@ class Tests(unittest.TestCase):
         actual=subprocess.run
         def local(command,**kw):
             # Swap only the remote connection options for a throwaway library.
-            return actual(command[:3]+[str(library),command[-1]],**kw)
+            return actual(command[:3]+[str(library)]+command[8:],**kw)
         with patch.object(b.subprocess,"run",side_effect=local):
             self.s.services = services
             self.s.inbox = self.path / "inbox"
@@ -895,6 +994,8 @@ class Tests(unittest.TestCase):
             with path.open("rb") as stream:
                 self.assertTrue(self.s.import_file("same.epub",stream,path.stat().st_size)["existing"])
             self.assertEqual(services.add(path),"duplicate")
+            self.assertEqual(services.library_search("Orchard Writer")["items"][0]["title"],"Test Orchard")
+            self.assertFalse(services.library_search("NoMatch")["items"])
         self.assertEqual(len(list(library.rglob("*.epub"))),1)
 
 

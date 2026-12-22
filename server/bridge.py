@@ -27,8 +27,10 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 if __package__:
+    from . import mcp_api
     from .zlibrary import DownloadProblem, ZLibrary
 else:
+    import mcp_api
     from zlibrary import DownloadProblem, ZLibrary
 
 SESSION_SECONDS = 12 * 3600
@@ -370,6 +372,23 @@ class Services:
         return subprocess.run(cmd, input=self.cal_pass + "\n", text=True, capture_output=True,
                               timeout=180, env={**env, "LANG": "C.UTF-8", "CALIBRE_OVERRIDE_LANG": "en"})
 
+    def library_search(self, term):
+        # Quote each word as a literal Calibre search term, never a user-supplied field expression.
+        words = re.findall(r"[^\W_]+", term, re.UNICODE)
+        if not words:
+            raise Problem("Enter a title or author.")
+        query = 'formats:"=EPUB" and ' + " and ".join(f'(title:"{word}" or authors:"{word}")' for word in words)
+        try:
+            result = self.calibre_call("list", ["--for-machine", "--fields", "title,authors",
+                                                "--limit", "30", "--search", query])
+            if result.returncode:
+                raise ValueError()
+            rows = json.loads(result.stdout)
+            return {"items": [{"id": row["id"], "title": row["title"], "authors": row["authors"]}
+                              for row in rows[:30]]}
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+            raise Problem("Calibre search failed. Check the library connection.") from None
+
     def add(self, path):
         return self.add_with_id(path)[0]
 
@@ -456,6 +475,7 @@ class Shelf:
             conn.execute("""CREATE TABLE IF NOT EXISTS jobs(
                 id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE, title TEXT,
                 status TEXT, created INTEGER, progress INTEGER, note TEXT)""")
+            conn.execute("CREATE TABLE IF NOT EXISTS epub_requests(id TEXT PRIMARY KEY)")
             conn.execute("CREATE TABLE IF NOT EXISTS ignored_inbox(fingerprint TEXT PRIMARY KEY)")
             conn.execute("""CREATE TABLE IF NOT EXISTS direct_books(
                 id TEXT PRIMARY KEY, book TEXT, ext TEXT, origin TEXT)""")
@@ -499,7 +519,7 @@ class Shelf:
         items.append(dict(title="Search exact words", author=term, query=term))
         return {"items":items}
 
-    def options(self, args):
+    def options(self, args, *, epub_only=False):
         now = time.monotonic()
         with self.lock:
             self.streams = {k:v for k,v in self.streams.items() if v["expires"] > now}
@@ -512,7 +532,7 @@ class Shelf:
                 if getattr(self.services, "zlib", None):
                     sources = {"Z-Library":lambda: self.services.zlib.pages(query), **sources}
                 cursor = secrets.token_hex(16)
-                state = dict(expires=now+90, pending=set(sources), failed=[], items=[], seen=set())
+                state = dict(expires=now+90, epub_only=epub_only, pending=set(sources), failed=[], items=[], seen=set())
                 self.streams[cursor] = state
                 for name, pages in sources.items():
                     if name == "Prowlarr":
@@ -523,6 +543,8 @@ class Shelf:
             elif not isinstance(cursor,str) or cursor not in self.streams:
                 raise Problem("Search expired. Search again.")
             state = self.streams[cursor]
+            if state["epub_only"] != epub_only:
+                raise Problem("Search expired. Search again.")
             state["expires"] = now+90
         with self.ready:
             self.ready.wait_for(lambda: state["items"] or not state["pending"],timeout=1.5)
@@ -580,12 +602,12 @@ class Shelf:
                         return
                     if len(state["seen"]) >= 3000:
                         raise ValueError("Result limit")
-                    item = self.selection(name, row, link, state["seen"])
+                    item = self.selection(name, row, link, state["seen"], epub_only=state["epub_only"])
                     if item:
                         state["items"].append(item)
                         self.ready.notify_all()
 
-    def selection(self, name, row, link, seen):
+    def selection(self, name, row, link, seen, *, epub_only=False):
         direct = name == "Z-Library"
         try:
             size = int(row.get("size") or 0)
@@ -593,6 +615,8 @@ class Shelf:
         except (TypeError,ValueError):
             return
         if not link or not (0 if direct else 1) <= size <= MAX or row.get("rejected"):
+            return
+        if epub_only and not mcp_api.is_epub(row, link):
             return
         title = str(row.get("title") or "").strip()[:240]
         filename = str(row.get("filename") or row.get("fileName") or "").strip()[:240]
@@ -602,11 +626,11 @@ class Shelf:
             return
         seen.add(fp)
         key = secrets.token_hex(12)
-        self.cache[key] = (time.time()+900,title,fp,link)
+        self.cache[key] = (time.time()+900,title,fp,link,epub_only)
         if len(self.cache)>12000:
             self.cache = {k:v for k,v in list(self.cache.items())[-10000:] if v[0]>time.time()}
         return dict(id=key,title=title,filename=filename,source=name.split(" #")[0],size=size,seeders=seeds,
-                    author=str(row.get("author") or "")[:100],format=str(row.get("format") or "")[:12],
+                    author=str(row.get("author") or "")[:100],format="epub" if epub_only else str(row.get("format") or "")[:12],
                     indexer=str(row.get("indexer") or "")[:80])
 
     def search(self, term):
@@ -617,14 +641,16 @@ class Shelf:
             return {"items":[item for row,link in rows
                              if (item:=self.selection("Prowlarr",row,link,seen))][:40]}
 
-    def request(self, key, retry_id=None):
+    def request(self, key, retry_id=None, *, epub_only=False):
         if not isinstance(key,str):
             raise Problem("Select a release")
         with self.lock:
             selection = self.cache.get(key)
             if not selection or selection[0] < time.time():
                 raise Problem("Selection expired. Search again.")
-            _, title, fp, link = selection
+            _, title, fp, link, from_epub_search = selection
+            if from_epub_search != epub_only:
+                raise Problem("Use an option from this search interface.")
             uid = secrets.token_hex(10)
             with self.connect() as db:
                 old = db.execute("SELECT id,status,note FROM jobs WHERE fingerprint=?", (fp,)).fetchone()
@@ -666,6 +692,8 @@ class Shelf:
                 else:
                     db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?)",
                                (uid,fp,title,"submitting",int(time.time()),0,""))
+                    if epub_only:
+                        db.execute("INSERT INTO epub_requests VALUES(?)", (uid,))
         if isinstance(link,tuple):
             self.wake.set()
             return {"id":uid,"status":"queued"}
@@ -807,6 +835,7 @@ class Shelf:
             # A read-only inbox may still contain this file after a restart.
             if row["fingerprint"].startswith("file:"):
                 db.execute("INSERT OR IGNORE INTO ignored_inbox VALUES (?)", (row["fingerprint"],))
+            db.execute("DELETE FROM epub_requests WHERE id=?", (uid,))
             db.execute("DELETE FROM direct_books WHERE id=?", (uid,))
             db.execute("DELETE FROM calibre_imports WHERE job=?", (uid,))
             db.execute("DELETE FROM jobs WHERE id=?", (uid,))
@@ -951,7 +980,7 @@ class Shelf:
 
     def poll_torrents(self):
         with self.connect() as db:
-            pending = db.execute("SELECT * FROM jobs WHERE status IN ('queued','downloading','submitting') "
+            pending = db.execute("SELECT *, id IN (SELECT id FROM epub_requests) AS epub_only FROM jobs WHERE status IN ('queued','downloading','submitting') "
                                  "AND id NOT IN (SELECT id FROM direct_books)").fetchall()
         if not pending:
             return
@@ -980,6 +1009,8 @@ class Shelf:
             self.update(uid,"importing",100)
             try:
                 src = book_file(row["content_path"], self.services.root, self.mount)
+                if job["epub_only"] and src.suffix.lower() != ".epub":
+                    raise Problem("MCP requires EPUB. The downloaded file was not imported.")
                 if src.stat().st_size > MAX:
                     raise Problem("Book exceeds the size limit")
                 with tempfile.TemporaryDirectory() as tmp:
@@ -1029,7 +1060,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):
         pass
 
+    def do_DELETE(self):
+        if self.path in ("/mcp", "/mcp/"):
+            return mcp_api.handle(self, Problem)
+        self.send_error(404)
+
     def do_GET(self):
+        if self.path in ("/mcp", "/mcp/"):
+            return mcp_api.handle(self, Problem)
+        if self.path in mcp_api.METADATA and getattr(self.server, "mcp", None):
+            return self.reply(self.server.mcp.metadata())
         path = url.urlsplit(self.path).path
         if path in ("/discover", "/discover/"):
             file = STATIC / "index.html"
@@ -1067,6 +1107,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        if self.path in ("/mcp", "/mcp/"):
+            return mcp_api.handle(self, Problem)
         try:
             header = self.headers.get("Authorization", "").encode()
             # Require a same-origin custom request header for ambient browser credentials.
@@ -1153,7 +1195,19 @@ def listener(host="0.0.0.0", port=None, secret_dir=Path("/run/secrets")):
         ctx.load_cert_chain(secret_dir/"tls.crt", secret_dir/"tls.key")
     if port is None:
         port = 8443 if ctx else 8080
+    mcp = None
+    if any(os.getenv(k) for k in mcp_api.CONFIG):
+        if not all(os.getenv(k) for k in mcp_api.CONFIG):
+            raise Problem("Configure all MCP variables or leave them all blank")
+        resource = endpoint("MCP_PUBLIC_URL")
+        issuer = endpoint("MCP_KEYCLOAK_ISSUER")
+        if url.urlsplit(resource).path != "/mcp":
+            raise Problem("MCP_PUBLIC_URL must end in /mcp on the public HTTPS origin")
+        mcp = mcp_api.Keycloak(resource, issuer, os.environ["MCP_CLIENT_ID"],
+                               os.environ["MCP_ALLOWED_SUB"],
+                               lambda: read(client(), issuer + "/protocol/openid-connect/certs", timeout=6))
     server = ThreadingHTTPServer((host, port), Handler)
+    server.mcp = mcp
     if ctx:
         server.socket = ctx.wrap_socket(server.socket, server_side=True)
     return server

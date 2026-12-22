@@ -37,7 +37,7 @@ RUN set -eux; \
         python3-apsw python3-bs4 python3-css-parser python3-cssselect python3-dateutil \
         python3-html5-parser python3-html5lib python3-lxml python3-lxml-html-clean \
         python3-mechanize python3-msgpack python3-pil python3-pycryptodome \
-        python3-regex python3-xxhash; \
+        python3-regex python3-xxhash python3-jwt python3-cryptography; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir /state /downloads /app; chown 10001:10001 /state
 
