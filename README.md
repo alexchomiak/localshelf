@@ -12,7 +12,7 @@ Request one ebook at a time from KOReader or the web dashboard. The standalone c
 
 ### Optional Z-Library source
 
-Set `ZLIBRARY_URL` to an HTTPS base URL you trust and recreate the container. Leave it blank to disable the source. Anonymous mode parses HTML book cards that identify the format. For authenticated API search, provide both `secrets/zlibrary_email` and `secrets/zlibrary_password` locally. This adaptation of [ShelfBridge's Z-Library connector](https://github.com/selmant/shelfbridge/blob/main/internal/sources/zlib/search.go) uses a single configured origin and verified TLS. See [MIT notice](server/SHELFBRIDGE-LICENSE). It does not switch mirrors, forward credentials across hosts or bypass login challenges. Cross-origin download redirects, unsupported markup and missing formats may prevent imports. Direct downloads require one valid EPUB or PDF up to 256 MiB. The source may impose additional limits.
+Set `ZLIBRARY_URL` to an HTTPS base URL you trust and recreate the container. Leave it blank to disable the source. Anonymous mode parses HTML book cards that identify the format. For authenticated API search, set both `ZLIBRARY_EMAIL` and `ZLIBRARY_PASSWORD` privately. This adaptation of [ShelfBridge's Z-Library connector](https://github.com/selmant/shelfbridge/blob/main/internal/sources/zlib/search.go) uses a single configured origin and verified TLS. See [MIT notice](server/SHELFBRIDGE-LICENSE). It does not switch mirrors, forward credentials across hosts or bypass login challenges. Cross-origin download redirects, unsupported markup and missing formats may prevent imports. Direct downloads require one valid EPUB or PDF up to 256 MiB. The source may impose additional limits.
 
 The clients use cursor-based long polling. Batches contain up to 60 items, waiting up to 1.5 seconds when empty. An idle cursor expires after 90 seconds. A selection is valid for up to 15 minutes, subject to cache eviction or restart. Results are deduplicated by release fingerprint and limited to 3,000 eligible options per search, up to 30 pages of 100 per indexer and 100 Z-Library pages. A provider can return fewer or ignore pagination. The web dashboard and Kindle can still show successful sources if another fails.
 
@@ -23,19 +23,21 @@ Use one connector instance, a test Calibre library and a dedicated qBittorrent c
 1. In Unraid **Docker → Add Container**, set Name to `localshelf`, Repository to `alexchomiak/localshelf:latest`, and choose the private proxy network. Use the [variable list](unraid-variables.example) as a reference when adding individual variables. Replace example values with verified ones. Suggested Extra Parameters are `--user=10001:10001 --read-only --tmpfs=/tmp:rw,nosuid,nodev,size=512m --cap-drop=ALL --security-opt=no-new-privileges:true`.
 2. Provide HTTPS base URLs without API suffixes for Prowlarr and qBittorrent. Use a trusted HTTPS Content Server URL without `/opds`, and the actual Calibre server library ID, which can differ from the display name. Omit `INDEXER_IDS` or leave it blank to search all currently enabled Prowlarr torrent indexers. Local Shelf checks the list on each new search. To restrict searches, set a comma-separated list of IDs such as `1,2`. Disabled and Usenet indexers are excluded. Check that the chosen indexers actually return eligible links. Plain HTTP endpoints are rejected. If a service is HTTP-only, provide a secured endpoint before enabling it. Do not expose these admin UIs to the internet.
 3. Create the `localshelf` category in qBittorrent and configure its dedicated save path. Set `QBIT_DOWNLOAD_ROOT` to the absolute directory **as reported inside qBittorrent**. Map the same folder on Unraid to `/downloads` read-only. For example, if `QBIT_DOWNLOAD_ROOT` is `/data/downloads/localshelf` and the corresponding host path is `/mnt/user/data/downloads/localshelf`, use the latter as the host path. Do not mount your whole media share.
-4. Create `state/` and `secrets/` under the Local Shelf appdata directory. Map them to `/state` read/write and `/run/secrets` read-only. Set ownership to the configured numeric UID/GID, with directories mode 0700 and secret files 0600. The process needs read access to downloads and write access to state. The state directory contains the SQLite job ledger with titles, status and fingerprints. Back it up. The connector is designed for one user and all holders of the token share the same request list.
-5. Create these files in `secrets/` locally. Each value is plain text, one per file unless PEM. Never commit these files or put their values in the GitHub workflow.
+4. Map a persistent private appdata folder to `/state` read/write. Set ownership to the container UID/GID and mode 0700. Back up the SQLite ledger and Kindle key digest. Never point a new container at another running instance's state.
+5. Set the credentials below in masked Unraid variables. Enter values directly in Unraid and restrict Docker access, template files and backups. Masking hides values on screen but a Docker administrator can still access them. Keep values out of Git and logs.
 
-| File | Value |
+| Variable | Use |
 | --- | --- |
-| `discover_token` | Random 24–128 character URL-safe token. Generate with `openssl rand -hex 20` in a secure location. |
-| `prowlarr_key` | Prowlarr API key |
-| `qbit_user`, `qbit_password` | qBittorrent Web UI credentials |
-| `calibre_user`, `calibre_password` | Dedicated account allowed to add books only to the intended library |
-| `tls.crt`, `tls.key` | Required only for direct TLS on 8443. Omit both with TLS_ENABLED=false. |
+| `ADMIN_PASSWORD` | Unique 12–256 character password for the web dashboard. Generate the separate Kindle key after signing in. |
+| `PROWLARR_API_KEY` | Prowlarr API key |
+| `QBIT_API_KEY` | Preferred for [qBittorrent 5.2.0+](https://github.com/qbittorrent/qBittorrent/wiki/API-Key-Authentication-%28%E2%89%A5v5.2.0%29). Under Preferences → WebUI → API Key, reuse the existing key privately if available. Rotating invalidates the previous key for all clients. |
+| `QBIT_USERNAME` and `QBIT_PASSWORD` | Only needed if no qBittorrent key is configured. An invalid configured key fails without retrying the password. |
+| `CALIBRE_USERNAME` and `CALIBRE_PASSWORD` | Dedicated [Content Server account](https://manual.calibre-ebook.com/generated/en/calibredb.html) with add access limited to the desired library. |
+
+Existing installs can keep their read-only `/run/secrets` mount. Nonempty variables take precedence over the matching files `discover_token`, `prowlarr_key`, `qbit_api_key`, `qbit_user`, `qbit_password`, `calibre_user`, `calibre_password`, `zlibrary_email` and `zlibrary_password`. A configured qBittorrent API key always takes priority over password authentication. New private-proxy deployments need no secret files.
 
 6. For a private Nginx deployment, set `TLS_ENABLED=false`. Connect only Local Shelf and Nginx to a dedicated Docker bridge with outbound access. Leave port 8080 unpublished. Terminate HTTPS at Nginx and preserve the entire `/discover/` prefix and Authorization header. Nginx must overwrite `X-Forwarded-Proto` with `https`. Other containers with network access could forge that header or intercept unencrypted tokens, so isolate the network. Use [Cloudflare Full (strict)](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/) when Cloudflare connects to Nginx over HTTPS.
-7. If `TLS_ENABLED` is unset or true, the server uses HTTPS on 8443 and requires the certificate and key above. A missing certificate never triggers a plaintext fallback. Both modes require HTTPS for browser, Kindle and outbound service URLs. Click **Apply** and enable Autostart. Restart the connector after changing secret files.
+7. If `TLS_ENABLED` is unset or true, the server uses HTTPS on 8443 and requires `/run/secrets/tls.crt` and `/run/secrets/tls.key`. A missing certificate never triggers a plaintext fallback. Both modes require HTTPS for browser, Kindle and outbound service URLs. Click **Apply** and enable Autostart. Restart the connector after changing secret files.
 
 In the HTTPS Nginx virtual host, use the following [proxy settings](https://nginx.org/en/docs/http/ngx_http_proxy_module.html) for private HTTP mode.
 
@@ -54,7 +56,9 @@ location /discover/ {
 
 Open `https://your-connector-host/discover/` after deployment. Node 22 builds the React and Vite frontend during the Docker build. The Python service serves the compiled files and the API on the same port.
 
-Sign in with the administrator token from `secrets/discover_token`. Anyone with that token can see the household request history, submit requests, check integrations and retry imports. The dashboard keeps it in tab memory until sign-out or reload. Keep the dashboard private and configure credentials and endpoints through Unraid.
+Sign in with `ADMIN_PASSWORD`. The dashboard exchanges it for a random session token in tab memory. Sign-out invalidates the session on the server. Reloading clears the local session. Server sessions expire after 12 hours or a restart. Keep the dashboard private and rate-limit login attempts at the proxy.
+
+When upgrading, the old dashboard token still works as the password and an administrator bearer credential until you configure `ADMIN_PASSWORD` and recreate the container. This disables legacy administrator bearer access. Existing device keys remain valid with the same `/state` mount.
 
 - **Overview** refreshes every 15 seconds. Counts reflect connector requests only. Calibre remains the source for browsing the full library.
 - **Discover** searches eligible releases. Sending a request requires confirmation.
@@ -63,7 +67,7 @@ Sign in with the administrator token from `secrets/discover_token`. Anyone with 
 
 ### Kindle API key
 
-Under **Connections → Generate key**, save the one-time key privately. Only its SHA-256 digest is stored in SQLite. One device key is active at a time. Replacing or revoking it disables future requests with the old key. Queued jobs continue. Restoring an older database backup can restore an old key, so replace it after restoring. Keep the administrator token off the Kindle. Existing clients with the administrator token retain full privileges until you rotate that token and restart the backend.
+Under **Connections → Generate key**, save the one-time key privately. Only its SHA-256 digest is stored in SQLite. One device key is active at a time. Replacing or revoking it disables future requests with the old key. Queued jobs continue. Restoring an older database backup can restore an old key, so replace it after restoring. Keep the administrator password off the Kindle.
 
 ## Kindle client
 
@@ -96,10 +100,12 @@ Push this repo to your own GitHub repository with default branch `main`. Every p
 
 ## Interfaces
 
-All API routes accept JSON POST, require `Authorization: Bearer <discover_token>` and respond with JSON. A generated Kindle key also works as the bearer token for search, request and requests only. The bridge never accepts a download URL from the Kindle.
+All API routes accept JSON POST and return JSON. Except for login, use `Authorization: Bearer <session-token>`. A generated Kindle key also works as the bearer token for search, request and requests only. The bridge never accepts a download URL from the Kindle.
 
 | Route | JSON input | Response |
 | --- | --- | --- |
+| `/discover/api/login` | `{"password":"<admin-password>"}` | Returns a temporary dashboard session token |
+| `/discover/api/logout` | `{}` | Invalidates the current dashboard session |
 | `/discover/api/kindle-key` | `{"action":"generate"}` or `{"action":"revoke"}` | Admin only. Generation replaces any previous key and returns the new key once. |
 | `/discover/api/dashboard` | `{"page":1,"limit":12,"group":"all","query":""}` | Filtered requests, global counts, worker state and check results |
 | `/discover/api/check` | `{"service":"calibre"}` | Check result for calibre, qbit or prowlarr |

@@ -46,8 +46,18 @@ test("dashboard with isolated sample requests", async (t) => {
     const path = url.pathname.slice("/discover/".length);
     if (!path.startsWith("api/"))
       return route.fulfill({ path: "dist/" + (path || "index.html") });
-    if (req.headers().authorization !== "Bearer sample")
+    if (path === "api/login") {
+      if (
+        req.headers().authorization ||
+        req.postDataJSON().password !== "sample"
+      )
+        return route.fulfill({ status: 401, json: {} });
+      return route.fulfill({ json: { token: "session-only" } });
+    }
+    if (req.headers().authorization !== "Bearer session-only")
       return route.fulfill({ status: 401, json: {} });
+    if (path === "api/logout")
+      return route.fulfill({ json: { signed_out: true } });
     const body = req.postDataJSON();
     if (path === "api/kindle-key") {
       enabled = body.action === "generate";
@@ -111,10 +121,10 @@ test("dashboard with isolated sample requests", async (t) => {
   const click = (name) =>
     page.getByRole("button", { name, exact: typeof name === "string" }).click();
   await page.goto("https://shelf.test/discover/");
-  await page.getByLabel("Discover token").fill("invalid");
+  await page.getByLabel("Administrator password").fill("invalid");
   await click("Sign in");
   await page.getByRole("alert").waitFor();
-  await page.getByLabel("Discover token").fill("sample");
+  await page.getByLabel("Administrator password").fill("sample");
   await click("Sign in");
   await click("Manage");
   await click("Generate key");
@@ -167,7 +177,7 @@ test("dashboard with isolated sample requests", async (t) => {
   );
   await click("Open navigation");
   await click("Sign out");
-  await page.getByLabel("Discover token").waitFor();
+  await page.getByLabel("Administrator password").waitFor();
   assert.equal(
     await page.evaluate(() => localStorage.length + sessionStorage.length),
     0,

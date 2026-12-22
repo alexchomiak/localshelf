@@ -79,7 +79,8 @@ class Tests(unittest.TestCase):
                 b.endpoint("QBIT_URL")
             server=b.listener("127.0.0.1", 0, self.path)
         self.assertTrue(server.proxy_only)
-        server.auth=b"Bearer fixture"
+        with patch.dict(os.environ,{"ADMIN_PASSWORD":"fixture-password"}):
+            server.auth=b.DashboardAuth()
         server.shelf=self.s
         threading.Thread(target=server.serve_forever,daemon=True).start()
         self.addCleanup(server.server_close)
@@ -97,7 +98,7 @@ class Tests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as error:
             urllib.request.urlopen(req,timeout=5)
         self.assertEqual(error.exception.code,401)
-        req.add_header("Authorization","Bearer fixture")
+        req.add_header("Authorization","Bearer "+server.auth.login("fixture-password"))
         with urllib.request.urlopen(req,timeout=5) as res:
             self.assertEqual(json.load(res)["items"],[])
 
@@ -113,13 +114,15 @@ class Tests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             server=b.listener("127.0.0.1", 0, self.path)
         self.assertFalse(server.proxy_only)
-        server.auth=b"Bearer fixture"
+        with patch.dict(os.environ,{"ADMIN_PASSWORD":"fixture-password"}):
+            server.auth=b.DashboardAuth()
         server.shelf=self.s
         threading.Thread(target=server.serve_forever,daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         trust=ssl.create_default_context(cafile=str(cert))
-        def call(action,payload,auth="Bearer fixture"):
+        session="Bearer "+server.auth.login("fixture-password")
+        def call(action,payload,auth=session):
             req=urllib.request.Request("https://127.0.0.1:%d/discover/api/"%server.server_port+action,
                 data=json.dumps(payload).encode(),headers={"Authorization":auth,"Content-Type":"application/json"})
             with urllib.request.urlopen(req,context=trust,timeout=5) as response:
@@ -127,6 +130,15 @@ class Tests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as e:
             call("search",{"query":"Sample"},"Bearer incorrect")
         self.assertEqual(e.exception.code,401)
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            call("login", {"password":"incorrect"}, "")
+        self.assertEqual(denied.exception.code,401)
+        admin="Bearer "+call("login",{"password":"fixture-password"}, "")["token"]
+        self.assertIn("counts",call("dashboard",{},admin))
+        call("logout",{},admin)
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            call("dashboard",{},admin)
+        self.assertEqual(denied.exception.code,401)
         key=call("search",{"query":"Sample"})["items"][0]["id"]
         self.assertEqual(call("request",{"id":key})["status"],"queued")
         self.assertEqual(call("requests",{})["items"][0]["title"],"Test Orchard")
@@ -137,6 +149,7 @@ class Tests(unittest.TestCase):
             js = response.read().decode().split('src="/discover/')[1].split('"')[0]
         with urllib.request.urlopen(base + js, context=trust) as response:
             self.assertEqual(response.headers.get_content_type(), "text/javascript")
+            self.assertTrue(response.read())
         self.assertEqual(call("dashboard", {})["counts"]["active"], 1)
         for action in ("dashboard", "check", "recheck"):
             with self.assertRaises(urllib.error.HTTPError) as denied:
@@ -158,6 +171,22 @@ class Tests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as denied:
             call("requests", {}, device)
         self.assertEqual(denied.exception.code, 401)
+
+    def test_admin_password(self):
+        with patch.dict(os.environ,{},clear=True), patch.object(b,"SECRET_DIR",self.path):
+            with self.assertRaises(b.Problem):
+                b.DashboardAuth()
+            (self.path/"discover_token").write_text("legacy-fixture-password-1234")
+            self.assertTrue(b.DashboardAuth().authorized(b"Bearer legacy-fixture-password-1234"))
+            os.environ["ADMIN_PASSWORD"]="fixture-password"
+            auth=b.DashboardAuth()
+            self.assertFalse(auth.authorized(b"Bearer legacy-fixture-password-1234"))
+            self.assertFalse(auth.authorized(b"Bearer fixture-password"))
+            self.assertIsNone(auth.login("invalid"))
+            header=("Bearer "+auth.login("fixture-password")).encode()
+            self.assertTrue(auth.authorized(header))
+            with patch.object(b.time, "monotonic",return_value=b.time.monotonic()+43201):
+                self.assertFalse(auth.authorized(header))
 
     def test_kindle_key(self):
         key = self.s.manage_key("generate")["key"]
@@ -364,10 +393,48 @@ class Tests(unittest.TestCase):
             self.s.request("unknown")
         self.assertNotIn("magnet:",json.dumps(self.s.search("sample")))
 
+    def test_environment_credentials(self):
+        env = dict(PROWLARR_URL="https://prowlarr.test", QBIT_URL="https://qbit.test",
+                   CALIBRE_URL="https://books.test", CALIBRE_LIBRARY_ID="books",
+                   QBIT_DOWNLOAD_ROOT="/books", PROWLARR_API_KEY="fixture-prowlarr",
+                   QBIT_API_KEY="fixture-qbit", CALIBRE_USERNAME="fixture-user",
+                   CALIBRE_PASSWORD="fixture-pass")
+        with patch.dict(os.environ,env,clear=True), patch.object(b,"SECRET_DIR",self.path):
+            (self.path/"prowlarr_key").write_text("legacy")
+            services=b.Services()
+            self.assertEqual(services.api_key,"fixture-prowlarr")
+            self.assertFalse(hasattr(services,"q_pass"))
+            with patch.object(b,"read",side_effect=[b'{"localshelf":{}}', b'{"localshelf":{}}',
+                                                   b"Ok.", b"[]"]) as mock:
+                services.check("qbit")
+                services.enqueue("magnet:?xt=urn:btih:sample","ls-123")
+                services.transfers()
+                for call in mock.call_args_list:
+                    self.assertNotIn("auth/login",call.args[1])
+                    self.assertEqual(call.args[3]["Authorization"],"Bearer fixture-qbit")
+            with patch.object(b.subprocess,"run") as proc:
+                services.calibre_call("list",[])
+                self.assertFalse(set(proc.call_args.kwargs["env"]) & set(b.CREDENTIALS.values()))
+            os.environ.update(QBIT_USERNAME="user",QBIT_PASSWORD="pass")
+            with patch.object(b,"read",side_effect=OSError()) as mock:
+                with self.assertRaises(OSError):
+                    b.Services().transfers()
+                self.assertEqual(mock.call_count,1)
+            del os.environ["QBIT_API_KEY"]
+            del os.environ["PROWLARR_API_KEY"]
+            legacy=b.Services()
+            self.assertIsNone(legacy.q_key)
+            self.assertEqual(legacy.api_key,"legacy")
+            self.assertEqual(legacy.q_user,"user")
+            os.environ["QBIT_API_KEY"]="broken\nheader"
+            with self.assertRaises(b.Problem):
+                b.Services()
+
     def test_api_calls(self):
         services=b.Services.__new__(b.Services)
         services.qbit="https://qbit.example"
         services.category="localshelf"
+        services.q_key=None
         services.q_user=services.q_pass="fixture"
         with patch.object(b,"read",side_effect=[b"Ok.",b'{"localshelf":{}}',b"Ok."]) as mock:
             services.enqueue("magnet:?xt=urn:btih:sample","ls-123")

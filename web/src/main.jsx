@@ -79,13 +79,21 @@ async function api(token, action, data = {}) {
     redirect: "error",
     cache: "no-store",
     headers: {
-      Authorization: "Bearer " + token,
+      ...(token ? { Authorization: "Bearer " + token } : {}),
       "Content-Type": "application/json",
     },
     body: JSON.stringify(data),
     signal: AbortSignal.timeout(95000),
   });
-  if (response.status === 401) throw Error("Check your Discover token.");
+  if (response.status === 401) {
+    const error = Error(
+      action === "login"
+        ? "Check your administrator password."
+        : "Please sign in again.",
+    );
+    error.status = 401;
+    throw error;
+  }
   if (!response.headers.get("content-type")?.includes("application/json"))
     throw Error("Check the connector URL and proxy.");
   const result = await response.json();
@@ -123,11 +131,12 @@ function Login({ enter }) {
     [error, setError] = useState("");
   async function submit(e) {
     e.preventDefault();
-    const token = e.target.elements.token.value.trim();
-    if (!token) return;
+    const password = e.target.elements.password.value;
+    if (!password) return;
     setBusy(true);
     setError("");
     try {
+      const { token } = await api(null, "login", { password });
       const data = await api(token, "dashboard", { limit: 7 });
       enter({ token, data });
     } catch (err) {
@@ -145,17 +154,17 @@ function Login({ enter }) {
         <form onSubmit={submit}>
           <div className="eyebrow">Management dashboard</div>
           <h1>Welcome back</h1>
-          <p>Use your connector’s Discover token to manage book requests.</p>
-          <label htmlFor="token">Discover token</label>
+          <p>Sign in to manage book requests and Kindle access.</p>
+          <label htmlFor="password">Administrator password</label>
           <div className="input">
             <KeyRound />
             <input
-              id="token"
-              name="token"
+              id="password"
+              name="password"
               type="password"
-              placeholder="Enter token"
+              placeholder="Enter password"
               required
-              autoComplete="off"
+              autoComplete="current-password"
             />
           </div>
           {error && <p role="alert">{error}</p>}
@@ -163,7 +172,7 @@ function Login({ enter }) {
             {busy ? "Connecting…" : "Sign in"}
             <ArrowRight />
           </button>
-          <small>Your token stays in this tab until refresh or sign-out.</small>
+          <small>Your session stays in this tab for up to 12 hours.</small>
         </form>
       </section>
     </main>
@@ -311,7 +320,14 @@ function App({ session, logout }) {
     searchId = useRef(0);
   const limit = page === "overview" ? 7 : 12;
   const refresh = () => setRevision((n) => n + 1);
-  const call = (route, args) => api(session.token, route, args);
+  const call = async (route, args) => {
+    try {
+      return await api(session.token, route, args);
+    } catch (err) {
+      if (err.status === 401) logout();
+      throw err;
+    }
+  };
   useEffect(() => {
     const t = setTimeout(() => {
       setTerm(query);
@@ -918,7 +934,13 @@ function App({ session, logout }) {
 function Root() {
   const [session, set] = useState(null);
   return session ? (
-    <App session={session} logout={() => set(null)} />
+    <App
+      session={session}
+      logout={() => {
+        set((current) => (current === session ? null : current));
+        api(session.token, "logout").catch(() => {});
+      }}
+    />
   ) : (
     <Login enter={set} />
   );

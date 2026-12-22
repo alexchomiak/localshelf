@@ -1,14 +1,25 @@
-# Unraid variable names and examples. Replace placeholders before deployment.
-# Private Nginx network only. Keep port 8080 unpublished.
+# Variable names for Unraid. Set private values directly in masked fields.
 TLS_ENABLED=false
+ADMIN_PASSWORD=
 PROWLARR_URL=https://prowlarr.example.org
-# Optional restriction to selected enabled torrent indexers
-INDEXER_IDS=
+PROWLARR_API_KEY=
 QBIT_URL=https://qbit.example.org
+QBIT_API_KEY=
 QBIT_CATEGORY=localshelf
 QBIT_DOWNLOAD_ROOT=/data/downloads/localshelf
 CALIBRE_URL=https://books.example.org
 CALIBRE_LIBRARY_ID=ebooks
+CALIBRE_USERNAME=
+CALIBRE_PASSWORD=
+
+# Only for older qBittorrent installations without API key support
+# QBIT_USERNAME=
+# QBIT_PASSWORD=
+
+# Optional restriction to selected enabled torrent indexers
+INDEXER_IDS=
 
 # Optional HTTPS origin for authorized downloads
 ZLIBRARY_URL=
+# ZLIBRARY_EMAIL=
+# ZLIBRARY_PASSWORD=

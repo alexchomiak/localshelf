@@ -44,10 +44,34 @@ class Problem(Exception):
     """Only fixed messages from our code may reach the UI."""
 
 
+SECRET_DIR = Path("/run/secrets")
+CREDENTIALS = {
+    "prowlarr_key": "PROWLARR_API_KEY",
+    "qbit_api_key": "QBIT_API_KEY",
+    "qbit_user": "QBIT_USERNAME",
+    "qbit_password": "QBIT_PASSWORD",
+    "calibre_user": "CALIBRE_USERNAME",
+    "calibre_password": "CALIBRE_PASSWORD",
+    "zlibrary_email": "ZLIBRARY_EMAIL",
+    "zlibrary_password": "ZLIBRARY_PASSWORD",
+    "discover_token": "ADMIN_PASSWORD",
+}
+
+
+def configured(name):
+    return bool(os.getenv(CREDENTIALS[name])) or (SECRET_DIR / name).is_file()
+
+
 def secret(name):
-    value = (Path("/run/secrets") / name).read_text().rstrip("\r\n")
-    if not value or "\n" in value or "\r" in value:
-        raise Problem("Missing or invalid secret file")
+    variable = CREDENTIALS[name]
+    value = os.getenv(variable)
+    if not value:
+        try:
+            value = (SECRET_DIR / name).read_text().rstrip("\r\n")
+        except (OSError, UnicodeError):
+            raise Problem(f"Set {variable} or mount the corresponding secret file") from None
+    if not value.strip() or any(c in value for c in ("\n","\r","\x00")):
+        raise Problem(f"Invalid value for {variable}")
     return value
 
 
@@ -104,7 +128,7 @@ class Services:
         self.zlib = None
         if os.getenv("ZLIBRARY_URL"):
             credentials = None
-            if any((Path("/run/secrets") / n).exists() for n in ("zlibrary_email","zlibrary_password")):
+            if configured("zlibrary_email") or configured("zlibrary_password"):
                 credentials = (secret("zlibrary_email"), secret("zlibrary_password"))
             self.zlib = ZLibrary(endpoint("ZLIBRARY_URL"),client,read,credentials)
         self.prowlarr = endpoint("PROWLARR_URL")
@@ -116,8 +140,10 @@ class Services:
             raise Problem("Set a dedicated absolute qBittorrent download root")
         self.category = os.getenv("QBIT_CATEGORY", CATEGORY)
         self.api_key = secret("prowlarr_key")
-        self.q_user = secret("qbit_user")
-        self.q_pass = secret("qbit_password")
+        self.q_key = secret("qbit_api_key") if configured("qbit_api_key") else None
+        if not self.q_key:
+            self.q_user = secret("qbit_user")
+            self.q_pass = secret("qbit_password")
         self.cal_user = secret("calibre_user")
         self.cal_pass = secret("calibre_password")
         raw = os.getenv("INDEXER_IDS", "").strip()
@@ -167,11 +193,18 @@ class Services:
 
     def qb(self):
         opener = client()
+        base_headers = {"Referer": self.qbit + "/"}
+        if self.q_key:
+            base_headers["Authorization"] = "Bearer " + self.q_key
+
         def call(route, data=None, headers=None):
             return read(opener, self.qbit + "/api/v2/" + route, data,
-                        {"Referer": self.qbit + "/", **(headers or {})})
-        if call("auth/login", {"username": self.q_user, "password": self.q_pass}).strip() != b"Ok.":
-            raise Problem("qBittorrent login failed")
+                        {**(headers or {}), **base_headers})
+
+        if not self.q_key:
+            login = call("auth/login", {"username": self.q_user, "password": self.q_pass})
+            if login.strip() != b"Ok.":
+                raise Problem("qBittorrent login failed")
         return call
 
     def check(self, name):
@@ -181,7 +214,7 @@ class Services:
         if name == "qbit":
             if self.category not in json.loads(self.qb()("torrents/categories")):
                 raise Problem("The configured category is missing.")
-            return "Login and category verified"
+            return "API key and category verified" if self.q_key else "Login and category verified"
         if name == "calibre":
             # Same remote CLI and library as import. Read at most one title.
             p = self.calibre_call("list", ["--limit", "1", "--fields", "title"])
@@ -220,8 +253,9 @@ class Services:
     def calibre_call(self, action, args):
         cmd = ["calibredb", action, "--with-library", self.calibre + "/#" + self.library,
                "--username", self.cal_user, "--password", "<stdin>", *args]
+        env = {k:v for k,v in os.environ.items() if k not in CREDENTIALS.values()}
         return subprocess.run(cmd, input=self.cal_pass + "\n", text=True, capture_output=True,
-                              timeout=180, env={**os.environ, "LANG": "C.UTF-8", "CALIBRE_OVERRIDE_LANG": "en"})
+                              timeout=180, env={**env, "LANG": "C.UTF-8", "CALIBRE_OVERRIDE_LANG": "en"})
 
     def add(self, path):
         p = self.calibre_call("add", [str(path)])
@@ -614,6 +648,40 @@ class Shelf:
                 self.update(uid,"review",100,str(e) if isinstance(e,Problem) else "Check file, path and Calibre")
 
 
+class DashboardAuth:
+    """In-memory dashboard sessions. Device keys are managed by Shelf separately."""
+    def __init__(self):
+        password = secret("discover_token")
+        self.legacy = not os.getenv("ADMIN_PASSWORD")
+        if self.legacy and not re.fullmatch("[A-Za-z0-9_-]{24,128}", password):
+            raise Problem("Invalid legacy dashboard token")
+        if not 12 <= len(password) <= 256:
+            raise Problem("Set ADMIN_PASSWORD to a unique 12–256 character password")
+        self.password = password.encode()
+        self.lock = threading.Lock()
+        self.sessions = {}
+
+    def login(self, password):
+        if not isinstance(password, str) or not hmac.compare_digest(password.encode(), self.password):
+            return None
+        token = secrets.token_urlsafe(32)
+        with self.lock:
+            if len(self.sessions) >= 32:
+                del self.sessions[next(iter(self.sessions))]
+            self.sessions[("Bearer "+token).encode()] = time.monotonic() + 12*3600
+        return token
+
+    def authorized(self, header):
+        if self.legacy and hmac.compare_digest(header, b"Bearer "+self.password):
+            return True
+        with self.lock:
+            return self.sessions.get(header, 0) > time.monotonic()
+
+    def logout(self, header):
+        with self.lock:
+            self.sessions.pop(header, None)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):
         pass
@@ -664,10 +732,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             header = self.headers.get("Authorization", "").encode()
-            if not hmac.compare_digest(header, self.server.auth):
+            if self.path != PREFIX+"login" and not self.server.auth.authorized(header):
                 if (self.path not in (PREFIX+"search", PREFIX+"request", PREFIX+"requests")
                         or not self.server.shelf.kindle_auth(header)):
-                    return self.reply({"error":"Check the Discover access token"},401)
+                    return self.reply({"error":"Sign in again or check the Kindle key"},401)
             n = int(self.headers.get("Content-Length",0))
             if not 0 < n <= 2048 or self.headers.get_content_type()!="application/json":
                 return self.reply({"error":"Invalid request"},400)
@@ -675,7 +743,15 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(args,dict):
                 raise Problem("Invalid request")
             shelf = self.server.shelf
-            if self.path == PREFIX+"dashboard":
+            if self.path == PREFIX+"login":
+                token = self.server.auth.login(args.get("password"))
+                if not token:
+                    return self.reply({"error":"Incorrect dashboard password"},401)
+                answer = {"token":token}
+            elif self.path == PREFIX+"logout":
+                self.server.auth.logout(header)
+                answer = {"signed_out":True}
+            elif self.path == PREFIX+"dashboard":
                 answer = shelf.dashboard(args)
             elif self.path == PREFIX+"kindle-key":
                 answer = shelf.manage_key(args.get("action"))
@@ -723,13 +799,11 @@ def listener(host="0.0.0.0", port=None, secret_dir=Path("/run/secrets")):
 
 def main():
     os.umask(0o077)
-    token = secret("discover_token")
-    if not re.fullmatch("[A-Za-z0-9_-]{24,128}", token):
-        raise Problem("Set a 24–128 character random URL-safe token")
+    auth = DashboardAuth()
     shelf = Shelf(Services())
     server = listener()
     server.shelf = shelf
-    server.auth = ("Bearer "+token).encode()
+    server.auth = auth
 
     def worker():
         while True:
