@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import shutil
@@ -267,7 +268,7 @@ class Tests(unittest.TestCase):
         while result["more"]:
             result=self.s.options({"cursor":result["cursor"]})
             items.extend(result["items"])
-        self.assertEqual(result["failed"],["Z-Library"])
+        self.assertEqual(result["failed"],["Z-Library (Unexpected response)"])
         self.assertEqual(len(items),150)
 
     def test_auto_indexers(self):
@@ -317,6 +318,25 @@ class Tests(unittest.TestCase):
             self.assertEqual([len(rows) for rows in services.pages("Sample",7)], [100,1])
             self.assertIn("offset=100",mock.call_args.args[1])
             self.assertIn("indexerIds=7",mock.call_args.args[1])
+
+    def test_anonymous_search_redirect(self):
+        base="https://fixture.example"
+        path=base+"/s/Test?page=1"
+        def redirect(target):
+            return urllib.error.HTTPError(path,307,"private",{"Location":target},None)
+        blocked=urllib.error.HTTPError(path,503,"private",{},io.BytesIO(b"Checking your browser"))
+        with patch.object(b,"read",side_effect=[redirect(path),blocked]) as read:
+            provider=b.ZLibrary(base,b.client,read)
+            with self.assertRaises(ValueError) as error:
+                list(provider.pages("Test"))
+            self.assertEqual(b.search_failure(error.exception),"Browser check required")
+            self.assertEqual(read.call_count,2)
+            self.assertEqual(read.call_args_list[0],read.call_args_list[1])
+        with patch.object(b,"read",side_effect=redirect("https://other.example")) as read:
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                list(b.ZLibrary(base,b.client,read).pages("Test"))
+            self.assertEqual(b.search_failure(error.exception),"HTTP 307")
+            self.assertEqual(read.call_count,1)
 
     def test_provider_api(self):
         records = iter([b'{"response":{"user_id":1}}',b'{"books":[{"id":1,"title":"Test","extension":"pdf","filesize":10}]}'])

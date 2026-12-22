@@ -58,6 +58,19 @@ class ZLibrary:
                 raise ValueError("Login rejected")
         return client
 
+    def search_html(self, client, path):
+        # Some hosts set a session cookie and redirect once to the identical search URL.
+        for attempt in range(2):
+            try:
+                return self.read(client, path)
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    if attempt == 0 and exc.code in (302, 307) and exc.headers.get("Location") == path:
+                        continue
+                    if exc.code in (403, 503) and b"checking your browser" in exc.read(65536).lower():
+                        raise ValueError("Browser check required") from None
+                    raise
+
     def pages(self, query):
         client = self.session()
         seen = set()
@@ -69,7 +82,7 @@ class ZLibrary:
             else:
                 path = self.base + "/s/" + url.quote(query, safe="") + "?page=" + str(page)
                 parser = Cards()
-                parser.feed(self.read(client, path).decode("utf-8", "replace"))
+                parser.feed(self.search_html(client, path).decode("utf-8", "replace"))
                 books = parser.books
             if not books:
                 return

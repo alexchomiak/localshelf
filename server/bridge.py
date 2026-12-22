@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import ssl
 import subprocess
@@ -133,6 +134,24 @@ def read(opener, address, data=None, headers=None, timeout=45, *, service_base=N
         if len(body) > 8 * 1024 * 1024:
             raise Problem("Upstream response too large")
         return body
+
+
+def search_failure(exc):
+    # Never expose upstream URLs, response text or credentials.
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code}"
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, socket.gaierror):
+        return "DNS lookup failed"
+    if isinstance(reason, ssl.SSLError):
+        return "TLS failed"
+    if isinstance(reason, TimeoutError):
+        return "Timed out"
+    if isinstance(exc, urllib.error.URLError):
+        return "Connection failed"
+    if isinstance(exc, ValueError) and str(exc) in ("Browser check required", "Login rejected"):
+        return str(exc)
+    return "Unexpected response"
 
 
 def source(row, prowlarr):
@@ -453,9 +472,9 @@ class Shelf:
                 if time.monotonic() > state["expires"]:
                     return
                 self.collect(state, name, pages)
-        except Exception:
+        except Exception as exc:
             with self.ready:
-                state["failed"].append(name)
+                state["failed"].append(f"{name} ({search_failure(exc)})" if name == "Z-Library" else name)
         finally:
             with self.ready:
                 state["pending"].discard(name)
