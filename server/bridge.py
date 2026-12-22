@@ -23,6 +23,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX = 256 * 1024 * 1024
 PREFIX = "/discover/api/"
+STATIC = Path(__file__).parent / "static"
+GROUPS = {
+    "active": ("submitting","queued","downloading","importing"),
+    "imported": ("imported",),
+    "review": ("review",),
+    "duplicate": ("duplicate",),
+}
 FORMATS = (".epub", ".pdf")
 CATEGORY = "localshelf"
 
@@ -118,6 +125,26 @@ class Services:
             raise Problem("qBittorrent login failed")
         return call
 
+    def check(self, name):
+        if name == "prowlarr":
+            body = read(client(), self.prowlarr + "/api/v1/indexer",
+                        headers={"X-Api-Key": self.api_key})
+            enabled = {x["id"] for x in json.loads(body) if x.get("enable")}
+            if not set(self.indexers).issubset(enabled):
+                raise Problem("One or more configured indexers are missing or disabled.")
+            return "Configured indexers enabled"
+        if name == "qbit":
+            if self.category not in json.loads(self.qb()("torrents/categories")):
+                raise Problem("The configured category is missing.")
+            return "Login and category verified"
+        if name == "calibre":
+            # Same remote CLI and library as import. Read at most one title.
+            p = self.calibre_call("list", ["--limit", "1", "--fields", "title"])
+            if p.returncode:
+                raise Problem("Check the Content Server, library ID and login.")
+            return "Library readable"
+        raise Problem("Unknown integration")
+
     def enqueue(self, link, tag):
         qb = self.qb()
         if self.category not in json.loads(qb("torrents/categories")):
@@ -145,12 +172,14 @@ class Services:
     def transfers(self):
         return json.loads(self.qb()("torrents/info?" + url.urlencode({"category": self.category})))
 
+    def calibre_call(self, action, args):
+        cmd = ["calibredb", action, "--with-library", self.calibre + "/#" + self.library,
+               "--username", self.cal_user, "--password", "<stdin>", *args]
+        return subprocess.run(cmd, input=self.cal_pass + "\n", text=True, capture_output=True,
+                              timeout=180, env={**os.environ, "LANG": "C.UTF-8", "CALIBRE_OVERRIDE_LANG": "en"})
+
     def add(self, path):
-        # The remote CLI transports the book. No shared Calibre library mount.
-        cmd = ["calibredb", "add", "--with-library", self.calibre + "/#" + self.library,
-               "--username", self.cal_user, "--password", "<stdin>", str(path)]
-        p = subprocess.run(cmd, input=self.cal_pass + "\n", text=True, capture_output=True,
-                           timeout=180, env={**os.environ, "LANG": "C.UTF-8", "CALIBRE_OVERRIDE_LANG": "en"})
+        p = self.calibre_call("add", [str(path)])
         if not p.returncode and re.search(r"Added book ids:\s*\d+", p.stdout):
             return "imported"
         if "already exist in the database" in p.stdout + p.stderr:
@@ -206,6 +235,8 @@ class Shelf:
         self.db = Path(state) / "requests.sqlite"
         self.cache = {}
         self.lock = threading.Lock()
+        self.checks = {}
+        self.worker_status = "starting"
         with self.connect() as conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS jobs(
                 id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE, title TEXT,
@@ -273,6 +304,54 @@ class Shelf:
             return {"items":[dict(j) for j in db.execute(
                 "SELECT id,title,status,progress,note FROM jobs ORDER BY rowid DESC LIMIT 50")]}
 
+    def dashboard(self, args):
+        group, query = args.get("group","all"), args.get("query","")
+        page, limit = args.get("page",1), args.get("limit",12)
+        if (not isinstance(group,str) or group not in ("all", *GROUPS)
+                or not isinstance(query,str) or len(query)>160
+                or type(page) is not int or not 1 <= page <= 1000000
+                or type(limit) is not int or not 1 <= limit <= 50):
+            raise Problem("Invalid dashboard filters")
+        params = [query.strip()]
+        where = " WHERE instr(lower(title),lower(?))>0"
+        if group != "all":
+            values = GROUPS[group]
+            where += " AND status IN (" + ",".join("?" for _ in values) + ")"
+            params.extend(values)
+        with self.connect() as db:
+            totals = dict(db.execute("SELECT status,COUNT(*) FROM jobs GROUP BY status"))
+            counts = {k:sum(totals.get(state,0) for state in states) for k,states in GROUPS.items()}
+            counts["all"] = sum(totals.values())
+            total = db.execute("SELECT count(*) FROM jobs"+where,params).fetchone()[0]
+            page = min(page,max(1,(total+limit-1)//limit))
+            items = [dict(row) for row in db.execute(
+                "SELECT id,title,status,created,progress,note FROM jobs"+where+
+                " ORDER BY rowid DESC LIMIT ? OFFSET ?",[*params,limit,(page-1)*limit])]
+        return dict(items=items,counts=counts,total=total,page=page,
+                    checks=self.checks.copy(),worker=self.worker_status)
+
+    def check(self, name):
+        if name not in ("prowlarr","qbit","calibre"):
+            raise Problem("Unknown integration")
+        try:
+            message = self.services.check(name)
+            ok = True
+        except Exception as exc:
+            ok = False
+            message = str(exc) if isinstance(exc,Problem) else "Check the URL, TLS and credentials."
+        result = dict(ok=ok,message=message,checked=int(time.time()))
+        self.checks[name] = result
+        return result
+
+    def recheck(self, uid):
+        if not isinstance(uid,str):
+            raise Problem("Select a request to recheck.")
+        with self.connect() as db:
+            updated = db.execute("UPDATE jobs SET status='queued',note='' WHERE id=? AND status='review'",(uid,))
+            if updated.rowcount != 1:
+                raise Problem("Only requests awaiting review can be rechecked.")
+        return {"status":"queued"}
+
     def poll(self):
         with self.connect() as db:
             pending = db.execute("SELECT * FROM jobs WHERE status IN ('queued','downloading','submitting')").fetchall()
@@ -314,6 +393,31 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):
         pass
 
+    def do_GET(self):
+        path = url.urlsplit(self.path).path
+        if path in ("/discover", "/discover/"):
+            file = STATIC / "index.html"
+            mime = "text/html; charset=utf-8"
+        elif re.fullmatch(r"/discover/assets/[a-zA-Z0-9_./-]+", path) and ".." not in path:
+            file = STATIC / "assets" / path.split("/")[-1]
+            mime = {".js":"text/javascript", ".css":"text/css", ".woff2":"font/woff2",
+                    ".svg":"image/svg+xml"}.get(file.suffix)
+        else:
+            return self.send_error(404)
+        if not mime or not file.is_file():
+            return self.send_error(404)
+        body = file.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type",mime)
+        self.send_header("Content-Length",str(len(body)))
+        self.send_header("Cache-Control","no-cache" if file.name == "index.html" else "public, max-age=86400")
+        self.send_header("Content-Security-Policy",
+            "default-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Referrer-Policy","no-referrer")
+        self.end_headers()
+        self.wfile.write(body)
+
     def reply(self, data, code=200):
         body = json.dumps(data).encode()
         self.send_response(code)
@@ -334,7 +438,13 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(args,dict):
                 raise Problem("Invalid request")
             shelf = self.server.shelf
-            if self.path == PREFIX+"search":
+            if self.path == PREFIX+"dashboard":
+                answer = shelf.dashboard(args)
+            elif self.path == PREFIX+"check":
+                answer = shelf.check(args.get("service"))
+            elif self.path == PREFIX+"recheck":
+                answer = shelf.recheck(args.get("id"))
+            elif self.path == PREFIX+"search":
                 answer = shelf.search(args.get("query"))
             elif self.path == PREFIX+"request":
                 answer = shelf.request(args.get("id"))
@@ -367,7 +477,9 @@ def main():
         while True:
             try:
                 shelf.poll()
+                shelf.worker_status = "running"
             except Exception:
+                shelf.worker_status = "retrying"
                 print("Worker could not refresh transfers. Retrying in 30 seconds.")
             time.sleep(30)
     threading.Thread(target=worker,daemon=True).start()

@@ -1,6 +1,6 @@
 # Local Shelf
 
-Request one ebook at a time from KOReader. The standalone connector uses Prowlarr, qBittorrent and Calibre. No Readarr, author monitoring or RSS scans are required. Search covers releases returned by your configured indexers. This is a single-household pilot, not a public multi-user service.
+Request one ebook at a time from KOReader or the web dashboard. The standalone connector uses Prowlarr, qBittorrent and Calibre. No Readarr, author monitoring or RSS scans are required. Search covers releases returned by your configured indexers. This is a single-household pilot, not a public multi-user service.
 
 ## How it works
 
@@ -28,8 +28,19 @@ Use one connector instance, a test Calibre library and a dedicated qBittorrent c
 | `calibre_user`, `calibre_password` | Dedicated account allowed to add books only to the intended library |
 | `tls.crt`, `tls.key` | TLS certificate chain and matching private key for the connector |
 
-6. Route your chosen HTTPS hostname's `/discover/api/` path to the bridge on port 8443 over verified HTTPS, preserving path and Authorization. Use the correct upstream certificate name. Compose binds to loopback by default. If using a proxy in a separate container, use a private network or a restricted LAN bind IP reachable by that proxy. Avoid direct public exposure. Restrict access, limit request rates and set an upstream timeout of at least 90 seconds. All endpoints must use trusted certificates. No login cookies or Calibre credentials are needed by Discover. Restart the connector when rotating its secrets or certificate.
+6. Route your chosen HTTPS hostname's entire `/discover/` prefix (including assets and `/discover/api/`) to the bridge on port 8443 over verified HTTPS, preserving path and Authorization. Use the correct upstream certificate name. Compose binds to loopback by default. If using a proxy in a separate container, use a private network or a restricted LAN bind IP reachable by that proxy. Avoid direct public exposure. Restrict access, limit request rates and set an upstream timeout of at least 90 seconds. All endpoints must use trusted certificates. No login cookies or Calibre credentials are needed by Discover. Restart the connector when rotating its secrets or certificate.
 7. Check `docker compose config -q`, then start. If building from source, use `docker compose up -d --build`. The container listens on HTTPS only. If startup fails check permissions, TLS files, UID/GID and environment values. The bundled Calibre CLI must be compatible with the target Content Server version.
+
+## Web dashboard
+
+Open `https://your-connector-host/discover/` after deployment. Node 22 builds the React and Vite frontend during the Docker build. The Python service serves the compiled files and the API on the same port.
+
+Sign in with the same Discover token used by the Kindle. Anyone with that token can see the household request history, submit requests, check integrations and retry imports. The dashboard keeps it in tab memory until sign-out or reload. Keep the dashboard private and configure credentials and endpoints through Unraid.
+
+- **Overview** refreshes every 15 seconds. Counts reflect connector requests only. Calibre remains the source for browsing the full library.
+- **Discover** searches eligible releases. Sending a request requires confirmation.
+- **Requests** filters by title and status. Before using **Recheck transfer**, inspect the tagged torrent and check whether the book already reached Calibre. Rechecking can retry an import from the existing transfer. It never submits another torrent.
+- **Connections** checks enabled Prowlarr indexers, the qBittorrent category and Calibre library read access on demand. A successful check does not certify write permissions or download availability. Results reset on restart.
 
 ## Kindle client
 
@@ -42,21 +53,25 @@ Copy the configured `localshelf.koplugin` directory into `/mnt/us/koreader/plugi
 ## Tests and rollout
 
 - `make test` runs Python 3.11+ and Lua 5.4 tests. No runtime pip dependencies.
+- In `web/` with Node 22, run `npm ci`, `npm run build`, then `npm test`. Set `CHROME_PATH` to a Chrome executable or install the Playwright browser with `npx playwright install chromium`. Browser tests intercept all requests with sample data.
 - `make image-test` validates Compose, builds a native image and runs the Python tests offline in Docker. It generates a temporary TLS identity for a loopback API test and runs real Calibre CLI import and duplicate checks against an isolated filesystem library. Remote Calibre authentication, physical Kindle interactions, Prowlarr and qBittorrent remain deployment tests.
 - First try one authorized small EPUB. Verify the request tag, the completed content path, exactly one import and the same title in OPDS. Verify the original still seeds. Confirm a second request returns the prior job. Only then point the connector at your live library.
-- A job in **review** is intentionally not retried automatically. Check qBittorrent, mappings and Calibre before manual intervention. A missing tag or duplicate torrent can cause review after ten minutes. The first version has no retry/delete endpoint. A worker restart during import also marks review. The most recent 50 jobs appear on the Kindle.
+- A job in **review** is intentionally not retried automatically. Check qBittorrent, mappings and Calibre before manual intervention. A missing tag or duplicate torrent can cause review after ten minutes. The dashboard can recheck an existing transfer. There is no delete endpoint. A worker restart during import also marks review. The most recent 50 jobs appear on the Kindle.
 - For rollback, stop the connector, restore the previous plugin and restart KOReader. Preserve state, books and sidecars. Queued torrents remain in qBittorrent. No imported books are removed.
 
 ## GitHub Actions and Docker Hub
 
-Push this repo to your own GitHub repository with default branch `main`. Pushes to main and pull requests run tests and build without publishing. Set GitHub Actions variables `DOCKERHUB_USERNAME` and `DOCKERHUB_IMAGE` (for example `yourname/localshelf`), and the Actions secret `DOCKERHUB_TOKEN` with push permission. In **Actions → Test and publish Local Shelf → Run workflow**, choose main, enable **publish**, and choose a tag. The workflow pushes the tested Linux amd64 image and a second immutable-by-convention `sha-<12 characters>` tag. Pin a known working version for rollback. The Docker image contains only server code, not Kindle files or your deployment configuration.
+Push this repo to your own GitHub repository with default branch `main`. Pushes to main and pull requests run tests and build without publishing. Set GitHub Actions variables `DOCKERHUB_USERNAME` and `DOCKERHUB_IMAGE` (for example `yourname/localshelf`), and the Actions secret `DOCKERHUB_TOKEN` with push permission. In **Actions → Test and publish Local Shelf → Run workflow**, choose main, enable **publish**, and choose a tag. The workflow pushes the tested Linux amd64 image and a second immutable-by-convention `sha-<12 characters>` tag. Pin a known working version for rollback. The Docker image includes the connector and built dashboard. Kindle files and deployment settings stay outside the image.
 
 ## Interfaces
 
-All routes accept JSON POST, require `Authorization: Bearer <discover_token>` and respond with JSON. The bridge never accepts a download URL from the Kindle.
+All API routes accept JSON POST, require `Authorization: Bearer <discover_token>` and respond with JSON. The bridge never accepts a download URL from the Kindle.
 
 | Route | JSON input | Response |
 | --- | --- | --- |
+| `/discover/api/dashboard` | `{"page":1,"limit":12,"group":"all","query":""}` | Filtered requests, global counts, worker state and check results |
+| `/discover/api/check` | `{"service":"calibre"}` | Check result for calibre, qbit or prowlarr |
+| `/discover/api/recheck` | `{"id":"job-id"}` | Queued status for a job awaiting review |
 | `/discover/api/search` | `{"query":"author or title"}` | `items` with opaque ID, title, bytes and seeders |
 | `/discover/api/request` | `{"id":"selection-id"}` | Job ID and status |
 | `/discover/api/requests` | `{}` | Latest jobs, progress and review notes |

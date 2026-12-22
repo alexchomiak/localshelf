@@ -92,6 +92,42 @@ class Tests(unittest.TestCase):
         self.assertEqual(call("request",{"id":key})["status"],"queued")
         self.assertEqual(call("requests",{})["items"][0]["title"],"Test Orchard")
 
+        base = "https://127.0.0.1:%d/discover/" % server.server_port
+        with urllib.request.urlopen(base, context=trust) as response:
+            self.assertIn("frame-ancestors 'none'", response.headers["Content-Security-Policy"])
+            js = response.read().decode().split('src="/discover/')[1].split('"')[0]
+        with urllib.request.urlopen(base + js, context=trust) as response:
+            self.assertEqual(response.headers.get_content_type(), "text/javascript")
+        self.assertEqual(call("dashboard", {})["counts"]["active"], 1)
+        for action in ("dashboard", "check", "recheck"):
+            with self.assertRaises(urllib.error.HTTPError) as denied:
+                call(action, {}, "Bearer wrong")
+            self.assertEqual(denied.exception.code, 401)
+
+    def test_dashboard(self):
+        uid = self.s.request(self.id)["id"]
+        self.assertEqual(self.s.dashboard({"query":"oRCh"})["total"], 1)
+        self.assertEqual(self.s.dashboard({"group":"review"})["total"], 0)
+        with self.assertRaises(b.Problem):
+            self.s.recheck(uid)
+        self.s.update(uid, "review", 0, "Verify transfer")
+        page = self.s.dashboard({"group":"review", "page":5})
+        self.assertEqual(page["page"], 1)
+        self.assertEqual(page["counts"]["review"], 1)
+        self.assertNotIn("fingerprint", page["items"][0])
+        for bad in ({"group":"invalid"}, {"limit":51}, {"page":False}):
+            with self.assertRaises(b.Problem):
+                self.s.dashboard(bad)
+        self.s.recheck(uid)
+        self.s.poll()
+        self.assertEqual(len(self.api.tags), 1)
+        self.assertEqual(self.s.dashboard({})["items"][0]["progress"], 50)
+        self.api.check = lambda name: "OK"
+        self.assertTrue(self.s.check("calibre")["ok"])
+        with patch.object(self.api, "check", side_effect=ValueError("private details")):
+            self.assertFalse(self.s.check("qbit")["ok"])
+        self.assertNotIn("private details", str(self.s.dashboard({})))
+
     def test_flow(self):
         self.assertFalse(self.api.tags)
         result = self.s.request(self.id)

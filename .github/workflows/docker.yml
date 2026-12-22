@@ -24,6 +24,16 @@ jobs:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y lua5.4
       - run: make test
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test dashboard
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+          npx playwright install --with-deps chromium
+          npm test
       - run: make image-test
       - name: Publish the tested amd64 image
         if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'

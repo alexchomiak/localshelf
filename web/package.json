@@ -1,0 +1,20 @@
+{
+  "name": "localshelf-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build --base=/discover/",
+    "dev": "vite --base=/discover/",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "lucide-react": "^0.577.0",
+    "@fontsource-variable/inter": "^5.2.0"
+  },
+  "devDependencies": {
+    "vite": "^7.3.0",
+    "playwright": "^1.56.1"
+  }
+}

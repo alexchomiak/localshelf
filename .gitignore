@@ -12,3 +12,5 @@ __pycache__/
 .DS_Store
 *.zip
 localshelf_hosts.lua
+web/dist/
+node_modules/

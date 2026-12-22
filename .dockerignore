@@ -2,3 +2,8 @@
 !Dockerfile
 !server/
 !server/*.py
+!web/
+!web/package*.json
+!web/index.html
+!web/src/
+!web/src/**

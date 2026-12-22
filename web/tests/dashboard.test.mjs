@@ -1,0 +1,136 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { chromium } from "playwright";
+
+test("dashboard with isolated sample requests", async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_PATH,
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({
+    viewport: { width: 1440, height: 950 },
+  });
+  page.setDefaultTimeout(4000);
+  const errors = [],
+    writes = [],
+    checks = {};
+  page.on("pageerror", (e) => errors.push(e.message));
+  const items = [
+    "The Time Machine",
+    "The Secret Garden",
+    "A Room with a View",
+    "The Wind in the Willows",
+    "The Odyssey",
+    "The Lost World",
+    "Little Women",
+  ].map((title, i) => ({
+    title,
+    id: String(i),
+    created: Math.floor(Date.now() / 1000) - 600 - i * 4200,
+    progress: 64,
+    status: [
+      "downloading",
+      "imported",
+      "review",
+      "imported",
+      "queued",
+      "duplicate",
+      "imported",
+    ][i],
+  }));
+  await page.route("**/*", async (route) => {
+    const req = route.request(),
+      url = new URL(req.url());
+    if (url.origin !== "https://shelf.test") return route.abort();
+    const path = url.pathname.slice("/discover/".length);
+    if (!path.startsWith("api/"))
+      return route.fulfill({ path: "dist/" + (path || "index.html") });
+    if (req.headers().authorization !== "Bearer sample")
+      return route.fulfill({ status: 401, json: {} });
+    const body = req.postDataJSON();
+    if (path === "api/check") {
+      checks[body.service] = {
+        ok: true,
+        checked: Date.now() / 1000,
+        message: "Verified",
+      };
+      return route.fulfill({ json: checks[body.service] });
+    }
+    if (path === "api/dashboard") {
+      const matches = items.filter(
+        (x) =>
+          (!body.group || body.group === "all" || x.status === body.group) &&
+          x.title.includes(body.query || ""),
+      );
+      return route.fulfill({
+        json: {
+          items: matches,
+          worker: "running",
+          checks,
+          page: 1,
+          total: matches.length,
+          counts: { all: 7, active: 2, imported: 3, review: 1, duplicate: 1 },
+        },
+      });
+    }
+    if (path === "api/search")
+      return route.fulfill({
+        json: {
+          items: [{ id: "release", title: "Emma", size: 1048576, seeders: 3 }],
+        },
+      });
+    writes.push([path, body.id]);
+    return route.fulfill({ json: { status: "queued" } });
+  });
+  const click = (name) =>
+    page.getByRole("button", { name, exact: typeof name === "string" }).click();
+  await page.goto("https://shelf.test/discover/");
+  await page.getByLabel("Discover token").fill("invalid");
+  await click("Sign in");
+  await page.getByRole("alert").waitFor();
+  await page.getByLabel("Discover token").fill("sample");
+  await click("Sign in");
+  await click("Manage");
+  await click("Check all");
+  await page.locator(".check.ok").nth(2).waitFor();
+  await click("Overview");
+  await page.locator(".job").nth(6).waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  if (process.env.SCREENSHOT)
+    await page.screenshot({ path: process.env.SCREENSHOT });
+  await click("Review requests");
+  await page.getByText("1 result").waitFor();
+  await click(/A Room with a View/);
+  await click("Recheck transfer");
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  await page.getByLabel("Filter by title").fill("Garden");
+  await page
+    .locator(".job:only-of-type")
+    .filter({ hasText: "Garden" })
+    .waitFor();
+  assert.match(await page.locator(".job").innerText(), /Secret Garden/);
+  await click("Discover books");
+  await page.getByLabel("Search releases").fill("Emma");
+  await click("Search");
+  await click(/Emma/);
+  assert.deepEqual(writes, [["api/recheck", "2"]]);
+  await click("Request book");
+  await page.getByLabel("Filter by title").waitFor();
+  assert.deepEqual(writes[1], ["api/request", "release"]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await click("Open navigation");
+  await click("Overview");
+  assert.ok(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  );
+  await click("Open navigation");
+  await click("Sign out");
+  await page.getByLabel("Discover token").waitFor();
+  assert.equal(
+    await page.evaluate(() => localStorage.length + sessionStorage.length),
+    0,
+  );
+  assert.deepEqual(errors, []);
+});
