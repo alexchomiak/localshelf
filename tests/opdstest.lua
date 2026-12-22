@@ -24,7 +24,9 @@ pages[start].link[1].href=start
 assert(not pcall(C.scan,fetch))
 local function partial(_,k)files[k]="partial" end
 assert(not pcall(C.acquire,books[3],partial))
+files["fake/"..books[3].uuid..".offloaded"]=true
 local dst=C.acquire(books[3],function(_,k)files[k]="complete" end)
+assert(not files["fake/"..books[3].uuid..".offloaded"])
 assert(files[dst]=="complete" and files[dst..".json"].title=="Title 3")
 assert(not pcall(C.acquire,books[3],partial))
 print("Passed origin, pagination, dedup, merge, loop, partial, retry and no overwrite")

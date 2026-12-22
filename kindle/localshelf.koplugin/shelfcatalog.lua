@@ -147,6 +147,7 @@ function M.acquire(b,fetch)
         if not os.rename(part,dst) then os.remove(dst..".json") error("space",0) end
     end)
     if not ok then os.remove(part) error(err,0) end
+    os.remove(S.root.."/"..b.uuid..".offloaded")
     return dst
 end
 return M

@@ -150,6 +150,14 @@ local function work(view,label,task,success,background,failed)
     end
     UI:scheduleIn(0.35,poll)
 end
+function A.reloadLocal(view)
+    view:release()
+    view.books=Catalog.merge(S.books(),view.all and library or nil)
+    view:recentBooks()
+    view:updateStorage()
+    view:selectBooks()
+    view:refresh()
+end
 function A.apply(view,all)
     showall=all and library~=nil
     view.all=showall

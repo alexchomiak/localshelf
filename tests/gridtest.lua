@@ -13,6 +13,9 @@ t.readhistory={hist={{file=2,time=500}}}
 t["apps/filemanager/filemanagerbookinfo"]={getCoverImage=function(_,_,p) if p~=1 then return obj end end}
 local tasks={}
 obj.scheduleIn=function(_,delay,fn)tasks[#tasks+1]=fn end
+local held
+t["ffi/util"]={df=function()return 32000000000,28960000000 end}
+t.shelfactions={show=function(_,b)held=b end}
 local V=require("shelfview")
 local books={}
 for i=1,13 do books[i]={title="Title "..i,author="A"..i,path=i,format="epub",time=i} end
@@ -20,6 +23,12 @@ local v=V:new{owner={},books=books,more=noop}
 local function paint() v:paintTo(obj) end
 local function tap(x,y) v:onShelfTap(nil,{pos={x=x,y=y}}) paint() end
 paint()
+assert(v.storage=="3.04 / 32.00 GB" and v.ges_events.ShelfHold)
+v:onShelfHold(nil,{pos={x=1,y=200}})
+assert(not held)
+v:onShelfHold(nil,{pos={x=92,y=204}})
+assert(held==books[2] and not opened)
+held=nil
 assert(#tasks==1 and not next(v.images))
 table.remove(tasks,1)()
 assert(v.images[2] and not v.images[13])
@@ -40,6 +49,8 @@ v:onShelfSwipe(nil,{direction="west"}) paint() assert(v.page==2)
 tap(415,91) tap(350,310) assert(#v.selected==1 and v.page==1)
 tap(85,91) assert(#v.selected==13)
 tap(555,90) tap(480,200) assert(v.cols==1 and v.per==5)
+v:onShelfHold(nil,{pos={x=340,y=172}})
+assert(held==v.selected[1])
 tap(550,91) tap(480,149) assert(v.cols==3)
 tap(460,35) dialog.getInputText=function()return "Title 13" end dialog.buttons[1][2].callback() paint()
 assert(#v.selected==1)

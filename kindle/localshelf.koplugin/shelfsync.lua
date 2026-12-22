@@ -166,6 +166,8 @@ function M.batch(fetch,space,check)
             local stamp=meta and tostring(meta.mtime).."/"..tostring(meta.size)
             if prior then
                 if prior.stamp~=stamp or prior.title~=b.title or prior.author~=author then state.review=state.review+1 end
+            elseif lfs.attributes(d..uuid..".offloaded") then
+                -- Keep intentionally offloaded books remote until a manual download.
             elseif not fmt or existing[C.key(author,b.title)] or not meta or not tonumber(meta.size) or tonumber(meta.size)>268435456 then
                 state.review=state.review+1
             else

@@ -28,6 +28,7 @@ local function progress(b)
         data = ok and data or {}
         b.state = status[data.status] or "Unread"
         b.percent = min(100,max(0,floor((tonumber(data.percent_finished) or 0)*100+0.5)))
+        if data.status=="reading" and data.percent_finished==0 then b.state="Unread" end
         b.badge = b.state=="Finished" and "Read" or b.state=="Unread" and "New" or b.percent.."%"
     end
     return b.state
@@ -36,9 +37,15 @@ end
 function View:init()
     self.page,self.filter,self.query = 1,filters[1],""
     self.images,self.hits = {},{}
-    if not self.results then self:recentBooks() end
+    if not self.results then self:recentBooks() self:updateStorage() end
     self.key_events.ShelfExit = {{"Back"}}
     self:layout()
+end
+function View:updateStorage()
+    local ok,total,free=pcall(function() return require("ffi/util").df("/mnt/us") end)
+    if ok and total and free and total>0 and free>=0 and free<=total then
+        self.storage=string.format("%.2f / %.2f GB",(total-free)/1e9,total/1e9)
+    end
 end
 function View:recentBooks()
     local recent = {}
@@ -56,6 +63,7 @@ function View:layout()
         ShelfTap={Range:new{ges="tap",range=self.dimen}},
         ShelfSwipe={Range:new{ges="swipe",range=self.dimen}},
     }
+    if not self.results then self.ges_events.ShelfHold={Range:new{ges="hold",range=self.dimen}} end
     self.unit = min(self.w/600,self.h/800)
     self:selectBooks()
 end
@@ -179,6 +187,19 @@ function View:open(b)
     UI:nextTick(function() require("apps/reader/readerui"):showReader(b.path) end)
 end
 
+function View:onShelfHold(_,ges)
+    if self.busy or self.popup or self.results then return true end
+    for _,r in ipairs(self.hits) do
+        local b=r[6]
+        if b and not b.remote and ges.pos.x>=r[1] and ges.pos.y>=r[2]
+                and ges.pos.x<r[3] and ges.pos.y<r[4] then
+            require("shelfactions").show(self,b)
+            break
+        end
+    end
+    return true
+end
+
 function View:onShelfTap(_,ges)
     if self.busy then if ges.pos.x>self.w-math.floor(145*self.unit) and ges.pos.y<math.floor(68*self.unit) then self.account.cancel() end return true end
     for i=#self.hits,1,-1 do
@@ -220,7 +241,7 @@ function View:paintTo(bb)
     local pad,bar,tool,foot=u(22),u(68),u(56),u(54)
     local top=bar+tool
     self.hits={}
-    local function hit(x,y,ww,hh,fn) table.insert(self.hits,{x,y,x+ww,y+hh,fn}) end
+    local function hit(x,y,ww,hh,fn,book) table.insert(self.hits,{x,y,x+ww,y+hh,fn,book}) end
     local function rect(x,y,ww,hh,c) bb:paintRect(floor(x),floor(y),floor(ww),floor(hh),c) end
     local function label(s,x,y,width,size,bold,align,color)
         local t=Text:new{text=s,face=Font:getFace("cfont",size),bold=bold or false,
@@ -321,9 +342,9 @@ function View:paintTo(bb)
         end
         -- Do not turn the margins, row gaps or letterboxing into book taps.
         if grid then
-            hit(ix,iy,iw,ih,function() self:open(b) end)
+            hit(ix,iy,iw,ih,function() self:open(b) end,b)
         else
-            hit(x,y+u(8),cw,ch-u(16),function() self:open(b) end)
+            hit(x,y+u(8),cw,ch-u(16),function() self:open(b) end,b)
         end
     end
     if #self.selected==0 then
@@ -335,7 +356,8 @@ function View:paintTo(bb)
     end
     rect(0,h-foot,w,1,line)
     local fy=h-foot/2
-    label(#self.selected..(#self.selected==1 and " book" or " books"),pad,fy,w/2,15,false,nil,muted)
+    label(#self.selected..(#self.selected==1 and " book" or " books"),pad,fy,w/3-pad,15,false,nil,muted)
+    if self.storage then label(self.storage,w/3,fy,w/3,14,false,"center",muted) end
     label(self.page.." of "..self.pages,w-u(158),fy,u(104),15,false,"center")
     if self.page>1 then arrow(w-u(185),fy,1) hit(w-u(220),h-foot,u(70),foot,function() self:move(-1) end) end
     if self.page<self.pages then arrow(w-u(26),fy,-1) hit(w-u(70),h-foot,u(70),foot,function() self:move(1) end) end

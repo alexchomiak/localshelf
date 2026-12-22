@@ -40,3 +40,9 @@ assert(calls==2 and #s.books()==2)
 assert(not pcall(s.batch,fetch,function()return 50 end))
 assert(files["old/Sample Writer - Test Orchard.epub"]=="original")
 print("Passed two pages, duplicate, invalid payload, retry, repeat, storage and original preservation")
+
+local base="test/"..string.rep("2",36)
+files[base..".epub"]=nil
+files[base..".offloaded"]=true
+batch(true) batch(true)
+assert(calls==2 and #s.books()==1)

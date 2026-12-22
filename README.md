@@ -2,6 +2,12 @@
 
 Request one ebook at a time from KOReader or the web dashboard. The standalone connector uses Prowlarr, qBittorrent and Calibre. No Readarr, author monitoring or RSS scans are required. Search includes configured Prowlarr indexers and an optional Z-Library connector. This is a single-household pilot, not a public multi-user service.
 
+## Managing downloaded books
+
+Long-press a downloaded cover or list row. **Clear progress** resets the local reading position and shows the book as unread in Local Shelf. Bookmarks, notes, highlights and reading statistics stay in place. **Offload** removes the local book file after confirmation and leaves Calibre and KOReader sidecars alone. Close the book first if it is open in the reader. Check that you have another copy before offloading a sideloaded book.
+
+For Local Shelf downloads, automatic sync skips offloaded IDs until you manually download them from **All**. Restoring the same file path and format allows KOReader to reuse its sidecar. The library footer displays used and total storage for `/mnt/us` in decimal GB.
+
 ## How it works
 
 1. Tap **Add Book** in Local Shelf. Enter the hostname on first use and a Kindle API key. Select **Remember me on this Kindle** to retain it after restarting KOReader. Search opens a cover grid with up to 30 [Open Library](https://openlibrary.org/dev/docs/api/search) matches. Select a cover to search both providers. An exact title match keeps your original search words. For other matches the search uses the selected title and author. Tap **All files** to search both providers with your original words even if a book is missing from Open Library. If there are no catalog matches, this happens automatically. The Kindle fetches public cover thumbnails from Open Library for visible matches, without sending account credentials. The selected cover represents the title, not a specific file. File cards show format, size and source. A missing format is inferred from the filename or release title when possible. Tap for full details. Web Discover goes straight to release options.
