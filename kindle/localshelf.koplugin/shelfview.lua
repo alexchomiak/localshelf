@@ -36,7 +36,7 @@ end
 function View:init()
     self.page,self.filter,self.query = 1,filters[1],""
     self.images,self.hits = {},{}
-    self:recentBooks()
+    if not self.results then self:recentBooks() end
     self.key_events.ShelfExit = {{"Back"}}
     self:layout()
 end
@@ -238,10 +238,11 @@ function View:paintTo(bb)
     end
     rect(0,0,w,h,white)
     arrow(pad,bar/2,1)
+    if self.results then return self:paintResults(bb,u,hit,rect,label,arrow,pad,bar,foot) end
     label("Library",pad+u(34),bar/2,w-u(410),27,true)
     hit(0,0,u(52),bar,function() self:onShelfExit() end)
     local searchx=w-u(206)
-    label("Discover",searchx-u(136),bar/2,u(115),18,true,"center")
+    label("Add Book",searchx-u(136),bar/2,u(115),18,true,"center")
     hit(searchx-u(145),0,u(130),bar,function() require("shelfdiscover").open(self) end)
     local cx,cy=searchx+u(18),floor(bar/2)-u(3)
     for i=0,359 do

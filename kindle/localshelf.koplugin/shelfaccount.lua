@@ -51,13 +51,24 @@ function A.dropCovers(view)
     end
     clean(c.dir)
 end
+local function publicCover(id,file)
+    -- No account headers or configurable hosts on the public cover request.
+    assert(id:match("^[1-9]%d*$") and #id<=12)
+    local cmd="/usr/bin/curl -q -fsL --proto '=https' --proto-redir '=https' --max-redirs 3"
+        .." --cacert /mnt/us/koreader/data/ca-bundle.crt --connect-timeout 4 --max-time 10"
+        .." --max-filesize 524288 -o "..file.." -- 'https://covers.openlibrary.org/b/id/"..id.."-M.jpg?default=false'"
+    local code=os.execute(cmd)
+    assert(code==0 or code==true)
+    assert((require("libs/libkoreader-lfs").attributes(file,"size") or math.huge)<=524288)
+end
 function A.covers(view)
     A.dropCovers(view)
-    if not token or not view.all or view.closed or job then return end
+    if view.closed or job or view.match then return end
+    if not view.results and (not token or not view.all) then return end
     local list={}
     for i=(view.page-1)*view.per+1,math.min(view.page*view.per,#view.selected) do
         local b=view.selected[i]
-        if b.remote and b.thumb then list[#list+1]=b end
+        if b.remote and (view.results and b.cover_id or b.thumb) then list[#list+1]=b end
     end
     if #list==0 then return end
     local dir=workspace()
@@ -70,8 +81,13 @@ function A.covers(view)
     c.pid=util.runInSubProcess(function()
         for _,b in ipairs(list) do
             local file=dir.."/"..b.uuid..".jpg"
-            local url=Catalog.thumbnail(b.thumb,width,height)
-            local ok,err=pcall(Catalog.request,dir,token,url,file..".part",1048576)
+            local ok,err
+            if view.results then
+                ok,err=pcall(publicCover,b.cover_id,file..".part")
+            else
+                local url=Catalog.thumbnail(b.thumb,width,height)
+                ok,err=pcall(Catalog.request,dir,token,url,file..".part",1048576)
+            end
             if ok then os.rename(file..".part",file) else
                 os.remove(file..".part")
                 if err=="login" then break end
@@ -196,6 +212,49 @@ end
 function A.refresh(view)
     local auth=token or Login.read()
     if auth then refresh(view,auth) else A.login(view) end
+end
+-- Keep the last good catalog until the import is visible in a complete OPDS scan.
+function A.syncImported(view,grid,book,done,failed)
+    local auth=token or Login.read()
+    if not auth then
+        done()
+        return A.login(view)
+    end
+    local id=type(book.calibre_id)=="string" and book.calibre_id:match("^%d+$")
+    local attempts=0
+    local function scan()
+        if grid.closed or view.closed then return end
+        attempts=attempts+1
+        work(grid,"Updating library…",function(dir)
+            return Catalog.scan(function(url) return Catalog.feed(dir,auth,url) end)
+        end,function(result)
+            if grid.closed or view.closed then return end
+            local found
+            if id then
+                for _,b in ipairs(result) do
+                    if b.url and b.url:match("^/get/[%w_]+/(%d+)")==id then found=b break end
+                end
+                if not found then
+                    if attempts<3 then return UI:scheduleIn(3*attempts,scan) end
+                    return failed("Imported into Calibre, but not yet visible in All. Refresh from My Requests.")
+                end
+            end
+            token,library=auth,result
+            A.apply(view,true)
+            if found then
+                for i,b in ipairs(view.selected) do
+                    if b.uuid==found.uuid then
+                        view:move(math.ceil(i/view.per)-view.page)
+                        break
+                    end
+                end
+            end
+            done()
+        end,true,function()
+            if not grid.closed then failed("Calibre has the book. Refresh All to retry the catalog sync.") end
+        end)
+    end
+    scan()
 end
 function A.download(view,b)
     if not token then return A.login(view) end

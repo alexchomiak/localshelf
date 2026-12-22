@@ -53,6 +53,13 @@ tap(38,90) assert(#v.selected==2)
 tap(260,266) assert(dialog.ok_text=="Download & open")
 dialog.ok_callback()
 assert(opened=="success.epub")
+local scans,finished=0,false
+t.shelfcatalog.scan=function()
+    scans=scans+1
+    return {{uuid="r",title="Remote",author="B",remote=true,format="epub",url=scans<2 and "/get/epub/120" or "/get/epub/12/library"}}
+end
+A.syncImported(v,{}, {calibre_id="12"},function()finished=true end,error)
+assert(scans==2 and finished and v.all)
 A.logout(v)
 assert(not A.signed() and not saved and #v.selected==1)
 print("Passed masked login, failed login, All / Downloaded, confirmation, automatic open and sign-out")

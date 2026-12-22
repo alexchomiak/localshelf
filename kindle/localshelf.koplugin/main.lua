@@ -126,7 +126,13 @@ function P:more(view)
     if A.saved() then
         table.insert(choices,2,{text="Change OPDS login",callback=function() A.login(view) end})
     end
-    show("Library settings",choices)
+    local sections={{text="LocalShelf",bold=true,select_enabled=false}}
+    for _,item in ipairs(require("shelfdiscover").settings(view)) do
+        sections[#sections+1]=item
+    end
+    sections[#sections+1]={text="Calibre & sync",bold=true,select_enabled=false}
+    for _,item in ipairs(choices) do sections[#sections+1]=item end
+    show("Library settings",sections)
 end
 function P:addToMainMenu(items)
     for _,prefix in ipairs({"filemanager","reader"}) do

@@ -306,11 +306,15 @@ class Services:
                               timeout=180, env={**env, "LANG": "C.UTF-8", "CALIBRE_OVERRIDE_LANG": "en"})
 
     def add(self, path):
+        return self.add_with_id(path)[0]
+
+    def add_with_id(self, path):
         p = self.calibre_call("add", [str(path)])
-        if not p.returncode and re.search(r"Added book ids:\s*\d+", p.stdout):
-            return "imported"
+        match = re.search(r"Added book ids:\s*(\d+)", p.stdout)
+        if not p.returncode and match:
+            return "imported", match.group(1)
         if "already exist in the database" in p.stdout + p.stderr:
-            return "duplicate"
+            return "duplicate", None
         raise Problem("Check Calibre import and account permissions")
 
 
@@ -376,6 +380,7 @@ class Shelf:
         self.streams = {}
         self.search_slots = threading.BoundedSemaphore(8)
         self.checks = {}
+        self.wake = threading.Event()
         self.worker_status = "starting"
         with self.connect() as conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS jobs(
@@ -383,6 +388,8 @@ class Shelf:
                 status TEXT, created INTEGER, progress INTEGER, note TEXT)""")
             conn.execute("""CREATE TABLE IF NOT EXISTS direct_books(
                 id TEXT PRIMARY KEY, book TEXT, ext TEXT, origin TEXT)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS calibre_imports(
+                job TEXT PRIMARY KEY, calibre_id TEXT NOT NULL)""")
             conn.execute("""CREATE TABLE IF NOT EXISTS kindle_key(
                 slot INTEGER PRIMARY KEY CHECK(slot=1), digest BLOB NOT NULL)""")
             conn.execute("UPDATE jobs SET status='review',note='Check Calibre before retrying' WHERE status='importing'")
@@ -402,7 +409,7 @@ class Shelf:
 
     def books(self, query):
         term = self.term(query)
-        params = url.urlencode(dict(q=term, fields="title,author_name,first_publish_year", limit=30))
+        params = url.urlencode(dict(q=term, fields="title,author_name,first_publish_year,cover_i", limit=30))
         items = []
         try:
             body = read(client(), "https://openlibrary.org/search.json?" + params,
@@ -413,6 +420,9 @@ class Shelf:
                 if title:
                     items.append(dict(title=title, author=author, year=doc.get("first_publish_year"),
                                       query=(title+" "+author).strip()[:160]))
+                    cover = doc.get("cover_i")
+                    if type(cover) is int and 0 < cover < 10**12:
+                        items[-1]["cover_id"] = str(cover)
         except Exception:
             pass
         items.append(dict(title="Search exact words", author=term, query=term))
@@ -554,9 +564,12 @@ class Shelf:
                                (uid,*link,self.services.zlib.base))
                     db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?)",
                                (uid,fp,title,"queued",int(time.time()),0,""))
-                    return {"id":uid,"status":"queued"}
-                db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?)",
-                           (uid,fp,title,"submitting",int(time.time()),0,""))
+                else:
+                    db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?)",
+                               (uid,fp,title,"submitting",int(time.time()),0,""))
+        if isinstance(link,tuple):
+            self.wake.set()
+            return {"id":uid,"status":"queued"}
         try:
             self.services.enqueue(link, "ls-"+uid)
         except Exception:
@@ -565,8 +578,10 @@ class Shelf:
         self.update(uid,"queued",0)
         return {"id":uid,"status":"queued"}
 
-    def update(self, uid, status, progress, note=""):
+    def update(self, uid, status, progress, note="", calibre_id=None):
         with self.connect() as db:
+            if calibre_id:
+                db.execute("INSERT OR REPLACE INTO calibre_imports VALUES (?,?)", (uid,calibre_id))
             db.execute("UPDATE jobs SET status=?,progress=?,note=? WHERE id=?", (status,progress,note,uid))
 
     def jobs(self, ids=None):
@@ -576,7 +591,8 @@ class Shelf:
         where = (" WHERE id IN (" + ",".join("?" for i in ids) + ")") if ids else ""
         with self.connect() as db:
             return {"items":[dict(j) for j in db.execute(
-                "SELECT id,title,status,progress,note,fingerprint LIKE 'file:%' AS local_file,EXISTS(SELECT 1 FROM direct_books d WHERE d.id=jobs.id) AS direct FROM jobs"
+                "SELECT id,title,status,progress,note,(SELECT calibre_id FROM calibre_imports WHERE job=jobs.id) AS calibre_id,"
+                "fingerprint LIKE 'file:%' AS local_file,EXISTS(SELECT 1 FROM direct_books d WHERE d.id=jobs.id) AS direct FROM jobs"
                 +where+" ORDER BY rowid DESC LIMIT 50",ids or [])]}
 
     def manage_key(self, action):
@@ -659,7 +675,8 @@ class Shelf:
                 provider.download(job["book"], path, MAX)
                 validate(path)
                 self.update(uid,"importing",100)
-                self.update(uid,self.services.add(path),100)
+                status, calibre_id = self.services.add_with_id(path)
+                self.update(uid,status,100,calibre_id=calibre_id)
         except Exception as exc:
             self.update(uid,"review",0,str(exc) if isinstance(exc,Problem)
                         else "Check Z-Library access, file and Calibre")
@@ -947,13 +964,14 @@ def main():
 
     def worker():
         while True:
+            shelf.wake.clear()
             try:
                 shelf.poll()
                 shelf.worker_status = "running"
             except Exception:
                 shelf.worker_status = "retrying"
                 print("Worker could not refresh transfers. Retrying in 30 seconds.")
-            time.sleep(30)
+            shelf.wake.wait(30)
     threading.Thread(target=worker,daemon=True).start()
     server.serve_forever()
 

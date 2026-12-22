@@ -14,7 +14,13 @@ end}
 local scheduled={}
 function ui:scheduleIn(_,fn) scheduled[#scheduled+1]=fn end
 function ui:show(d)dialog=d end
-function ui:close()end
+function ui:close(widget)widget.closed=true end
+t.shelfresults={new=function(_,o)
+    o.refresh=function()end
+    o.update=function(self,more)self.moreResults=more end
+    return o
+end}
+local phase="imported"
 function ui:nextTick(fn)fn()end
 function ui:new(d)d.addWidget=function(self,w) self.check=w end d.switchItemTable=function(self,title,rows)self.title=title self.item_table=rows end d.getInputText=function()return d.test end d.onShowKeyboard=function()end return d end
 for _,name in ipairs({"ui/uimanager","ui/widget/infomessage","ui/widget/inputdialog","ui/widget/menu","ui/widget/confirmbox"})do t[name]=ui end
@@ -24,10 +30,10 @@ t.rapidjson={encode=function(a)
     return "{}" end,
     decode=function()
         if route=="books" then return {items={{title="Test",author="Author",query="Test Author"}}} end
-        if route=="options" then return {cursor="next",more=true,items={{source="Prowlarr",title="Test",size=1048576,seeders=3,id="a"}}} end
+        if route=="options" then return {cursor="next",more=true,items={{source="Prowlarr",title="Test [PDF]",size=1048576,seeders=3,id="a"}}} end
         if route=="second" then return {items={{source="Z-Library",title="Test",filename="Test.epub",format="epub",size=0,id="b"}}} end
         if route=="request" then return {id="x",status="queued"} end
-        return {items={{id="x",title="Test",status="imported",local_file=1,note=""}}}
+        return {items={{id="x",title="Test",status=phase,local_file=1,note=""}}}
     end}
 io.popen=function(cmd)
     assert(cmd:find("https://shelf.test/discover/api/",1,true) and not cmd:find("fakefake",1,true))
@@ -38,7 +44,11 @@ local saved
 G_reader_settings={readSetting=function() return saved end,saveSetting=function(_,_,s) saved=s end}
 t.shelfconfig={discover="discover.example.org"}
 local D=require("shelfdiscover")
-local view={account={busy=function()return false end,work=function(_,_,task,cb)cb(task("/tmp/mock"))end,refresh=function()opened=true end}}
+local view={refresh=function()end,account={syncImported=function(_,grid,_,done)
+    assert(grid.step==4 and not grid.closed)
+    opened=true
+    done()
+end,busy=function()return false end,work=function(_,_,task,cb)cb(task("/tmp/mock"))end,refresh=function()opened=true end}}
 D.open(view)
 dialog.test="http://shelf.test/foo"
 dialog.buttons[1][2].callback()
@@ -69,42 +79,64 @@ restart()
 enter(true)
 assert(stored and origin=="shelf.test")
 restart()
-assert(dialog.item_table[4].text=="Sign out and forget key")
-dialog.item_table[4].callback()
+assert(dialog.title:find("Add Book"))
+assert(D.settings(view)[3].text=="Sign out and forget key")
+D.settings(view)[3].callback()
 assert(not stored)
 restart()
 enter(true)
 restart()
 status="401ok"
-dialog.item_table[2].callback()
+D.settings(view)[1].callback()
 assert(not stored)
 status="200ok"
 restart()
 enter(true)
-restart()
-dialog.item_table[1].callback()
-dialog.test="Sample"
-dialog.buttons[1][2].callback()
-dialog.item_table[1].callback()
-assert(route=="options" and dialog.item_table[1].text:find("Prowlarr"))
+local function request()
+    D.open(view)
+    assert(dialog.title:find("Add Book"))
+    dialog.test="Sample"
+    dialog.buttons[1][2].callback()
+    local titles=dialog
+    titles.choose(titles.books[1])
+    local grid=dialog
+    assert(route=="options" and grid.books[1].source=="Prowlarr")
+    assert(grid.books[1].kind=="PDF" and grid.books[1].sizeText=="1.0 MiB")
+    table.remove(scheduled,1)()
+    assert(#grid.books==2 and grid.books[2].kind=="EPUB" and grid.books[2].sizeText=="Size unknown")
+    grid.choose(grid.books[2])
+    assert(dialog.ok_text=="Request" and dialog.text:find("Z%-Library") and dialog.text:find("Test.epub"))
+    dialog.ok_callback()
+    assert(route=="request" and grid.step==1 and not grid.closed)
+    return grid,titles
+end
+local grid,titles=request()
+for i,state in ipairs({"downloading","importing","imported"}) do
+    phase=state
+    assert(not opened)
+    table.remove(scheduled,1)()
+    assert(grid.step==i+1)
+end
+assert(opened and grid.closed and titles.closed)
+opened=false
+grid,titles=request()
+grid.background()
+assert(grid.closed and titles.closed)
 table.remove(scheduled,1)()
-assert(#dialog.item_table==2 and dialog.item_table[2].text:find("Test.epub"))
-dialog.item_table[2].callback()
-assert(dialog.ok_text=="Request" and dialog.text:find("Z%-Library"))
-dialog.ok_callback()
-assert(route=="request" and dialog.text:find("queued"))
-assert(not opened)
 table.remove(scheduled,1)()
 assert(opened)
 opened=false
-D.open(view)
-dialog.item_table[2].callback()
+grid,titles=request()
+phase="review"
+table.remove(scheduled,1)()
+assert(not opened and grid.closed and dialog.text:find("review"))
+phase="imported"
+D.settings(view)[1].callback()
 assert(dialog.item_table[1].text:find("[File]",1,true))
 dialog.item_table[1].callback()
 assert(route=="requests" and opened)
-D.open(view)
-dialog.item_table[3].callback()
+D.settings(view)[2].callback()
 dialog.test="new.test"
 dialog.buttons[1][2].callback()
 assert(not stored and saved=="new.test" and dialog.text_type=="password")
-print("Passed Discover session, search, explicit confirmation and import refresh")
+print("Passed Add Book, streaming, confirmation, staged import, background, review and sign-out")

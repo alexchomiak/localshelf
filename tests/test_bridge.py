@@ -51,6 +51,9 @@ class Fake:
         return [dict(tags=self.tags[0],progress=self.progress,state="stalledUP",
                      content_path="/data/books/test.epub")]
 
+    def add_with_id(self, path):
+        return self.add(path), "57"
+
     def add(self, path):
         self.imports += 1
         assert path.name=="book.epub"
@@ -288,7 +291,8 @@ class Tests(unittest.TestCase):
         self.assertNotIn("private details", str(self.s.dashboard({})))
 
     def test_two_stage_search(self):
-        with patch.object(b,"read",return_value=b'{"docs":[{"title":"Orchard","author_name":["Writer"]}]}'):
+        with patch.object(b,"read",return_value=b'{"docs":[{"title":"Orchard","author_name":["Writer"],"cover_i":123}]}'):
+            self.assertEqual(self.s.books("Orchard")["items"][0]["cover_id"],"123")
             self.assertEqual(self.s.books("Orchard")["items"][0]["query"], "Orchard Writer")
         gate = threading.Event()
         self.addCleanup(gate.set)
@@ -315,11 +319,13 @@ class Tests(unittest.TestCase):
         key=items[0]["id"]
         self.assertFalse(self.api.tags)
         self.assertEqual(self.s.request(key),self.s.request(key))
+        self.assertTrue(self.s.wake.is_set())
         self.s=b.Shelf(self.api,self.path,self.path)
         self.s.poll()
         self.assertEqual(self.api.imports,1)
         self.assertEqual(self.s.jobs()["items"][0]["status"], "imported")
         self.assertEqual(self.s.jobs(["unknown"])["items"], [])
+        self.assertEqual(self.s.jobs()["items"][0]["calibre_id"],"57")
         self.assertEqual(self.s.dashboard({})["items"][0]["direct"], 1)
         self.assertFalse(self.api.tags)
 

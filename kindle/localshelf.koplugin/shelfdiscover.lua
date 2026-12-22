@@ -27,9 +27,9 @@ end
 local host=G_reader_settings and G_reader_settings:readSetting(setting)
 if not validHost(host) then host=require("shelfconfig").discover end
 local function info(text) UI:show(Info:new{text=text}) end
-local function menu(title,items,finish)
+local function menu(title,items)
     local m=Menu:new{title=title,item_table=items,width=require("device").screen:getWidth(),is_popout=false}
-    m.close_callback=function() if finish then finish() end UI:close(m) end
+    m.close_callback=function() UI:close(m) end
     UI:show(m)
     return m
 end
@@ -61,8 +61,8 @@ end
 local function post(view,route,args,done,background,failed,candidate)
     local current,server=token,host
     local key=candidate or current
-    if not key then return info("Connect to Discover first.") end
-    view.account.work(view,route=="search" and "Searching…" or "Checking requests…",function(dir)
+    if not key then return info("Connect to LocalShelf first.") end
+    view.account.work(view,route=="search" and "Searching…" or route=="request" and "Requesting book…" or "Checking requests…",function(dir)
         local base="https://"..server.."/discover/api/"
         local file=dir.."/feed"
         -- Encode payload and send authorization via stdin, never as command arguments.
@@ -78,7 +78,7 @@ local function post(view,route,args,done,background,failed,candidate)
         local f=assert(io.open(dir.."/status","rb"))
         local status=f:read("*a")
         f:close()
-        if status:match("^401") then return {error="Discover token rejected.",reset=true} end
+        if status:match("^401") then return {error="LocalShelf key rejected.",reset=true} end
         if not status:match("^200ok") and not status:match("^400ok") then error("network",0) end
         local r=assert(io.open(file,"rb"))
         local data=r:read(1048576)
@@ -92,7 +92,11 @@ local function post(view,route,args,done,background,failed,candidate)
                 return info("Key rejected. Could not remove the stored key.")
             end
         end
-        if r.error then if failed and not r.reset then return failed() end return info(r.error) end
+        if r.error then
+            if failed then failed() end
+            if r.reset or not failed then info(r.error) end
+            return
+        end
         done(r)
     end,background,failed)
 end
@@ -161,72 +165,144 @@ end
 function D.resume(view)
     if token and next(watched) then watch(view,next(watched)) end
 end
-local function options(view,book)
-    local rows,m={},nil
-    local closed=false
+local formats={epub=true,pdf=true,azw=true,azw3=true,mobi=true,cbz=true,cbr=true,djvu=true,fb2=true,txt=true}
+local function fileRow(b)
+    local filename=b.filename and b.filename~=""
+    local name=filename and b.filename or b.title
+    local kind=(b.format or ""):lower():gsub("^%.","")
+    if not formats[kind] then
+        kind=name:lower():match("%.([%w]+)$")
+        if not formats[kind] then
+            kind=nil
+            for word in (name.." "..b.title):lower():gmatch("%w+") do
+                if formats[word] then kind=word break end
+            end
+        end
+    end
+    local size=tonumber(b.size) or 0
+    local sizeText=size<=0 and "Size unknown" or size<1048576 and
+        string.format("%d KiB",math.ceil(size/1024)) or string.format("%.1f MiB",size/1048576)
+    local direct=b.source=="Z-Library"
+    local detail=direct and b.author or b.indexer
+    if not detail or detail=="" then detail=b.title~=name and b.title or "" end
+    return {id=b.id,name=name,filename=filename,kind=kind and kind:upper() or "Unknown",
+        sizeText=sizeText,detail=detail,source=b.source or "Prowlarr",
+        seeds=direct and "" or (b.seeders or 0).." seeds"}
+end
+
+local function waitForBook(view,grid,res,title,finish)
+    local function stop(message)
+        if grid.closed then return end
+        finish()
+        info(message)
+    end
+    local failures=0
+    local function tick()
+        if view.closed or grid.closed then return end
+        post(grid,"requests",{ids={res.id}},function(result)
+            if grid.closed or view.closed then return end
+            local job=result.items and result.items[1]
+            if not job or job.id~=res.id then return stop("Request unavailable. Check My Requests.") end
+            failures=0
+            if job.status=="review" then
+                return stop(job.note~="" and job.note or "Import needs review. See My Requests.")
+            end
+            local done=job.status=="imported" or job.status=="duplicate"
+            local step=done and 4 or job.status=="importing" and 3 or job.status=="downloading" and 2 or 1
+            if grid.step~=step then grid.step=step grid:refresh() end
+            if done then
+                view.account.syncImported(view,grid,job,finish,stop)
+            else
+                UI:scheduleIn(3,tick)
+            end
+        end,true,function()
+            if grid.closed then return end
+            failures=failures+1
+            if failures<3 and token then UI:scheduleIn(4,tick)
+            else stop("Could not check the download. See My Requests.") end
+        end)
+    end
+    grid.waiting,grid.step=title,1
+    grid.background=function()
+        if grid.closed then return end
+        finish()
+        watch(view,res.id)
+    end
+    grid:refresh()
+    UI:scheduleIn(0.4,tick)
+end
+local function options(view,book,parent)
+    local grid
+    local function finish()
+        UI:close(grid)
+        if parent then UI:close(parent) end
+        view:refresh()
+    end
+    local function choose(row)
+        local description=(row.filename and "File: " or "Release: ")..row.name
+        if row.detail~="" then description=description.."\n"..row.detail end
+        local summary=row.source.." · "..row.kind.." · "..row.sizeText
+        if row.seeds~="" then summary=summary.." · "..row.seeds end
+        UI:show(Confirm:new{text=description.."\n"..summary.."\n\nDownload and import into Calibre?",
+            ok_text="Request",ok_callback=function()
+                post(grid,"request",{id=row.id},function(res)
+                    if row.source=="Z-Library" and res.id then
+                        return waitForBook(view,grid,res,row.name,finish)
+                    end
+                    finish()
+                    if res.status=="imported" or res.status=="duplicate" then
+                        view.account.refresh(view)
+                    else
+                        info("Request status: "..res.status)
+                        watch(view,res.id)
+                    end
+                end)
+            end})
+    end
+    grid=require("shelfresults"):new{account=view.account,books={},match=book,choose=choose,moreResults=true}
+    UI:show(grid,"ui")
+    local function failed()
+        if not grid.closed and not grid.waiting then grid:update(false,"Search interrupted. Try again.") end
+    end
     local function receive(r)
-        if closed or view.closed then return end
+        if grid.closed or grid.waiting or view.closed then return end
         for _,b in ipairs(r.items) do
-            local direct=b.source=="Z-Library"
-            local name=b.filename and b.filename~="" and b.filename or b.title
-            local label="["..b.source.."] "
-            local size=b.size>0 and string.format("%.1f MiB",b.size/1048576) or "Size unknown"
-            local details=direct and string.upper(b.format) or b.seeders.." seeds"
-            if b.indexer and b.indexer~="" then details=details.." · "..b.indexer end
-            local summary=label..details.." · "..size
-            rows[#rows+1]={text=summary.." · "..name,callback=function()
-                local description=b.filename and b.filename~="" and "File: "..name or "Release: "..name
-                if b.author and b.author~="" then description=description.."\n"..b.author end
-                UI:show(Confirm:new{text=description.."\n"..summary.."\n\nDownload and import into Calibre?",
-                    ok_text="Request",ok_callback=function()
-                        post(view,"request",{id=b.id},function(res)
-                            if res.status=="imported" or res.status=="duplicate" then
-                                view.account.refresh(view)
-                            else
-                                info("Request status: "..res.status)
-                                watch(view,res.id)
-                            end
-                        end)
-                    end})
-            end}
+            grid.books[#grid.books+1]=fileRow(b)
         end
-        local title=#rows.." options"..(r.more and " · Searching…" or "")
-        if r.failed and #r.failed>0 then title=title.." · Unavailable: "..table.concat(r.failed,", ") end
-        if #rows==0 and not r.more then return info(title) end
-        if not m then
-            m=menu(title,#rows>0 and rows or {{text="Looking for files…",select_enabled=false}},
-                function() closed=true end)
-        elseif #r.items>0 or not r.more then
-            local first=((m.page or 1)-1)*(m.perpage or 1)+1
-            m:switchItemTable(title,rows,first)
-        end
+        local warning=r.failed and #r.failed>0 and "Unavailable: "..table.concat(r.failed,", ") or nil
+        if #r.items>0 or not r.more or warning~=grid.warning then grid:update(r.more,warning) end
         if r.more then
             UI:scheduleIn(0.05,function()
-                if not closed and not view.closed then
-                    post(view,"search",{mode="options",cursor=r.cursor},receive,true,function()
-                        if not closed then info("Search interrupted. Try again.") end
-                    end)
+                if not grid.closed and not grid.waiting and not view.closed then
+                    post(grid,"search",{mode="options",cursor=r.cursor},receive,true,failed)
                 end
             end)
         end
     end
-    post(view,"search",{mode="options",query=book.query},receive)
+    post(grid,"search",{mode="options",query=book.query},receive,true,failed)
 end
 local function search(view)
-    prompt("Search books · title or author",false,function(q)
+    prompt("Add Book · title or author",false,function(q)
         if #q<2 or #q>160 then return info("Enter 2–160 characters.") end
         post(view,"search",{query=q,mode="books"},function(r)
             local rows={}
             for _,book in ipairs(r.items) do
-                rows[#rows+1]={text=book.title.." · "..book.author..(book.year and " · "..book.year or ""),
-                    callback=function() options(view,book) end}
+                if book.title~="Search exact words" then
+                    rows[#rows+1]={title=book.title,author=book.author,year=book.year,query=book.query,
+                        remote=true,uuid="result"..(#rows+1),cover_id=book.cover_id}
+                end
             end
-            menu("Select a book",rows)
+            local grid
+            local function exact() options(view,{title=q,query=q},grid) end
+            if #rows==0 then return exact() end
+            grid=require("shelfresults"):new{books=rows,term=q,exact=exact,account=view.account,
+                choose=function(book) options(view,book,grid) end}
+            UI:show(grid,"ui")
         end)
     end)
 end
-local function changeServer(view)
-    prompt("Discover hostname (HTTPS)",false,function(s)
+local function changeServer(view,after)
+    prompt("LocalShelf hostname (HTTPS)",false,function(s)
         if not validHost(s) or s:lower()=="discover.example.org" then
             return info("Enter a DNS hostname without a scheme, port or path.")
         end
@@ -238,39 +314,41 @@ local function changeServer(view)
         end
         host=s:lower()
         G_reader_settings:saveSetting(setting,host)
-        D.open(view)
+        D.open(view,after)
     end,nil,host=="discover.example.org" and "" or host)
 end
-function D.open(view)
-    if host=="discover.example.org" or not validHost(host) then return changeServer(view) end
+function D.open(view,after)
+    after=after or search
+    if host=="discover.example.org" or not validHost(host) then return changeServer(view,after) end
     local storage=Login.discover(host)
     if not token then token=storage.read() end
-    if not token then
-        return prompt("Kindle API key\n"..host,true,function(s,remember)
-            if #s<24 or #s>128 or not s:match("^[%w_-]+$") then return info("Enter your Kindle API key from Connections.") end
-            -- Only persist a key after a successful authenticated, read-only request.
-            post(view,"requests",{limit=1},function(result)
-                if type(result.items)~="table" then return info("Unexpected Discover response.") end
-                token=s
-                local saved=remember and storage.save(s)
-                D.open(view)
-                if remember and not saved then
-                    info("Private storage unavailable. Connected for this session only.")
-                end
-            end,false,nil,s)
-        end,function() changeServer(view) end)
-    end
-    menu("Discover",{
-        {text="Search books",callback=function() search(view) end},
-        {text="My requests",callback=function() requests(view) end},
-        {text="Change server · "..host,callback=function() changeServer(view) end},
+    if token then return after(view) end
+    prompt("Kindle API key\n"..host,true,function(s,remember)
+        if #s<24 or #s>128 or not s:match("^[%w_-]+$") then return info("Enter your Kindle API key from Connections.") end
+        post(view,"requests",{limit=1},function(result)
+            if type(result.items)~="table" then return info("Unexpected LocalShelf response.") end
+            token=s
+            local saved=remember and storage.save(s)
+            after(view)
+            if remember and not saved then
+                info("Private storage unavailable. Connected for this session only.")
+            end
+        end,false,nil,s)
+    end,function() changeServer(view,after) end)
+end
+function D.settings(view)
+    return {
+        {text="My Requests",callback=function() D.open(view,requests) end},
+        {text="Change Server · "..host,callback=function()
+            changeServer(view,function() info("Connected to "..host) end)
+        end},
         {text="Sign out and forget key",callback=function()
             disconnect(view)
-            if not storage.forget() then
+            if not Login.discover(host).forget() then
                 return info("Signed out, but the saved key could not be removed.")
             end
-            info("Signed out of Discover. Key forgotten on this Kindle.")
+            info("Signed out of LocalShelf. Key forgotten on this Kindle.")
         end},
-    })
+    }
 end
 return D

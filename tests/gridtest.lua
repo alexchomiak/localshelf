@@ -52,3 +52,43 @@ v:onCloseWidget()
 for _,fn in ipairs(tasks) do fn() end
 assert(not next(v.images))
 print("Passed grid, fallback, progress, recent, paging, filter, list, search, open and rotation")
+
+local account={covers=noop,dropCovers=noop}
+local Grid=require("shelfresults")
+local picked
+w,h=600,800
+local rows={}
+for i=1,8 do
+    rows[i]={kind="EPUB",sizeText="512 KiB",name="Long name "..i,source="Z-Library",seeds="",detail="Author"}
+end
+v=Grid:new{match={title="Sample"},books=rows,choose=function(b)picked=b end,account=account}
+paint()
+assert(v.cols==2 and v.pages==2)
+tap(300,170)
+assert(not picked)
+tap(425,165)
+assert(picked==rows[2])
+v:onShelfSwipe(nil,{direction="west"})
+rows[9]=rows[1]
+v:update(false,"Unavailable")
+paint()
+assert(v.page==2)
+tap(100,180)
+assert(picked==rows[7])
+v.waiting,v.step,v.background="Sample",3,function() opened="background" end
+paint()
+tap(300,665)
+assert(opened=="background")
+v.waiting=nil
+w,h=800,600
+v:onScreenResize()
+paint()
+assert(v.cols==3 and v.per==6)
+v=Grid:new{books={{title="First",author="A",uuid="result1",remote=true}},term="First",
+    account=account,choose=function(b)picked=b end,exact=function()opened="exact" end}
+paint()
+tap(100,180)
+assert(picked.title=="First")
+tap(720,40)
+assert(opened=="exact")
+print("Passed search grid hit testing, paging, streaming, rotation and progress")
