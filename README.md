@@ -6,7 +6,7 @@ Request one ebook at a time from KOReader or the web dashboard. The standalone c
 
 Local Shelf opens over the file browser once per launch. Use **⋮ → Open Local Shelf on startup** to turn this off. Starting directly in a book is still supported. Use **⋮ → Restart KOReader** and confirm to restart through KOReader. With startup enabled, dismiss **KOReader Restarted** to return to your shelf. The notice uses a one-time restart timestamp that expires after five minutes.
 
-Downloaded covers are cached as you browse. **⋮ → Cache covers for All** also saves covers of remote Calibre books and defaults to off. Disabling that option or signing out of Calibre clears remote thumbnails. Search thumbnails remain temporary. The shared JPEG cache is limited to 96 MiB in KOReader's `cache/localshelf` directory. Cover images are unencrypted. Remote catalog access still requires a Calibre connection.
+Downloaded covers are cached as you browse. **⋮ → Cache covers for All** also saves covers of remote Calibre books and defaults to off. Disabling that option or signing out of Calibre clears remote thumbnails. Search thumbnails remain temporary. The shared JPEG cache is limited to 512 MiB in KOReader's `cache/localshelf` directory. Cover images are unencrypted. Remote catalog access still requires a Calibre connection.
 
 ## Managing downloaded books
 

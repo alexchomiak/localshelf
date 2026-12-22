@@ -4,7 +4,7 @@ local util=require("ffi/util")
 local hash=require("ffi/sha2").sha256
 local root=require("datastorage"):getDataDir().."/cache/localshelf"
 local setting="localshelf_cache_all"
-local limit=96*1024*1024
+local limit=512*1024*1024
 local index,used
 local M={}
 function M.enabled()
