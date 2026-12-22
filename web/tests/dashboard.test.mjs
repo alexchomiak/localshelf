@@ -58,6 +58,12 @@ test("dashboard with isolated sample requests", async (t) => {
       return route.fulfill({ status: 401, json: {} });
     if (path === "api/logout")
       return route.fulfill({ json: { signed_out: true } });
+    if (path === "api/upload") {
+      assert.equal(req.headers()["content-type"], "application/octet-stream");
+      assert.equal(req.headers()["x-file-name"], "Test%20book.pdf");
+      assert.equal(req.postDataBuffer().toString(), "%PDF-fixture");
+      return route.fulfill({ json: { status: "imported" } });
+    }
     const body = req.postDataJSON();
     if (path === "api/kindle-key") {
       enabled = body.action === "generate";
@@ -126,6 +132,13 @@ test("dashboard with isolated sample requests", async (t) => {
   await page.getByRole("alert").waitFor();
   await page.getByLabel("Administrator password").fill("sample");
   await click("Sign in");
+  const chooser = page.waitForEvent("filechooser");
+  await click("Import book");
+  await (await chooser).setFiles({
+    name: "Test book.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-fixture"),
+  });
+  await page.getByText("Book imported into Calibre.").waitFor();
+  await click("Dismiss");
   await click("Manage");
   await click("Generate key");
   await page.getByText("sample-only").waitFor();

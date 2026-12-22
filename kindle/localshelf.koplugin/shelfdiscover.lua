@@ -101,7 +101,7 @@ local function requests(view)
         local rows={}
         for _,b in ipairs(r.items) do
             local state=b.status=="downloading" and b.direct~=1 and tostring(b.progress).."%" or b.status
-            rows[#rows+1]={text=state.."  ·  "..(b.direct==1 and "[Z-Library] " or "[Prowlarr] ")..b.title,callback=function()
+            rows[#rows+1]={text=state.."  ·  "..(b.local_file==1 and "[File] " or b.direct==1 and "[Z-Library] " or "[Prowlarr] ")..b.title,callback=function()
                 if b.status=="imported" or b.status=="duplicate" then
                     view.account.refresh(view)
                 else info(b.title.."\n"..state.."\n"..b.note) end

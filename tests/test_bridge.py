@@ -165,10 +165,75 @@ class Tests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as denied:
                 call(route, {"action":"generate"}, device)
             self.assertEqual(denied.exception.code, 401)
+        path = self.path / "fixture.epub"
+        epub(path)
+        def upload(auth, name="Shelf%20book.epub"):
+            req=urllib.request.Request(base+"api/upload",data=path.read_bytes(), headers={
+                "Authorization":auth,"Content-Type":"application/octet-stream","X-File-Name":name})
+            with urllib.request.urlopen(req,context=trust,timeout=10) as res:
+                return json.load(res)
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            upload(device)
+        self.assertEqual(denied.exception.code,401)
+        with self.assertRaises(urllib.error.HTTPError) as invalid:
+            upload(session,"..%2Fbook.epub")
+        self.assertEqual(invalid.exception.code,400)
+        self.assertEqual(upload(session)["status"],"imported")
+        self.assertTrue(upload(session)["existing"])
+        row=call("requests",{},device)["items"][0]
+        self.assertEqual((row["title"],row["status"],row["local_file"]),("Shelf book","imported",1))
         call("kindle-key", {"action":"revoke"})
         with self.assertRaises(urllib.error.HTTPError) as denied:
             call("requests", {}, device)
         self.assertEqual(denied.exception.code, 401)
+
+    def test_inbox(self):
+        folder = self.path / "inbox"
+        folder.mkdir()
+        self.s.inbox = folder
+        path = folder / "Sample.epub"
+        path.write_bytes(b"working")
+        (folder / "linked.epub").symlink_to(path)
+        (folder / "part.epub.crdownload").write_bytes(b"partial")
+        self.s.poll()
+        epub(path)
+        self.s.poll()
+        self.assertEqual(self.s.jobs()["items"],[])
+        self.s.poll()
+        self.assertEqual(self.api.imports,1)
+        original = path.read_bytes()
+        path.rename(folder / "New name.epub")
+        restarted = b.Shelf(self.api,self.path,self.path)
+        restarted.inbox = folder
+        restarted.poll()
+        restarted.poll()
+        result = restarted.import_file("again.epub",io.BytesIO(original),len(original))
+        self.assertTrue(result["existing"])
+        self.assertEqual(self.api.imports,1)
+        self.assertEqual(len(restarted.jobs()["items"]),1)
+        self.assertEqual((folder / "New name.epub").read_bytes(),original)
+
+    def test_inbox_partial_pdf(self):
+        self.s.inbox = self.path / "inbox"
+        self.s.inbox.mkdir()
+        path = self.s.inbox / "Sample.PDF"
+        path.write_bytes(b"%PDF-1.4 incomplete")
+        self.s.poll()
+        self.s.poll()
+        self.assertEqual(self.api.imports,0)
+        self.assertEqual(self.s.jobs()["items"][0]["status"],"review")
+
+    def test_upload_review(self):
+        for size in (0, b.MAX+1, 10):
+            with self.assertRaises(b.Problem):
+                self.s.import_file("short.pdf",io.BytesIO(b"x"),size)
+        result = self.s.import_file("bad.epub",io.BytesIO(b"x"),1)
+        self.assertEqual(result["status"],"review")
+        with self.assertRaises(b.Problem):
+            self.s.recheck(result["id"])
+        self.s.poll()
+        self.assertEqual(self.api.imports,0)
+        self.assertEqual(self.s.dashboard({})["items"][0]["local_file"],1)
 
     def test_admin_password(self):
         with patch.dict(os.environ,{},clear=True), patch.object(b,"SECRET_DIR",self.path):
@@ -549,7 +614,15 @@ class Tests(unittest.TestCase):
             # Swap only the remote connection options for a throwaway library.
             return actual(command[:3]+[str(library),command[-1]],**kw)
         with patch.object(b.subprocess,"run",side_effect=local):
-            self.assertEqual(services.add(path),"imported")
+            self.s.services = services
+            self.s.inbox = self.path / "inbox"
+            self.s.inbox.mkdir()
+            shutil.copyfile(path,self.s.inbox / "orchard.epub")
+            self.s.poll()
+            self.s.poll()
+            self.assertEqual(self.s.jobs()["items"][0]["status"],"imported")
+            with path.open("rb") as stream:
+                self.assertTrue(self.s.import_file("same.epub",stream,path.stat().st_size)["existing"])
             self.assertEqual(services.add(path),"duplicate")
         self.assertEqual(len(list(library.rglob("*.epub"))),1)
 

@@ -931,3 +931,13 @@ dialog footer {
   overflow-wrap: anywhere;
   user-select: all;
 }
+
+.bookActions {
+  display: flex;
+  gap: 10px;
+}
+@media (max-width: 640px) {
+  .heading { flex-wrap: wrap; }
+  .bookActions { flex-wrap: wrap; }
+  .bookActions .secondary { padding: 0 12px; height: 39px; font-size: 12px; }
+}

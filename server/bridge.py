@@ -14,6 +14,7 @@ import shutil
 import socket
 import sqlite3
 import ssl
+import stat
 import subprocess
 import tempfile
 import threading
@@ -313,6 +314,10 @@ class Services:
         raise Problem("Check Calibre import and account permissions")
 
 
+def file_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def validate(path):
     if not 0 < path.stat().st_size <= MAX:
         raise Problem("Book exceeds the size limit or is empty")
@@ -320,6 +325,9 @@ def validate(path):
         with path.open("rb") as f:
             if f.read(5) != b"%PDF-":
                 raise Problem("Invalid PDF")
+            f.seek(max(0, path.stat().st_size - 1024))
+            if b"%%EOF" not in f.read():
+                raise Problem("Incomplete PDF")
     elif path.suffix.lower() == ".epub":
         with zipfile.ZipFile(path) as z:
             if (sum(f.file_size for f in z.infolist()) > MAX * 3
@@ -358,6 +366,9 @@ class Shelf:
     def __init__(self, services, state="/state", mount="/downloads"):
         self.services = services
         self.mount = Path(mount)
+        self.inbox = Path("/inbox")
+        self.observed = {}
+        self.file_slot = threading.BoundedSemaphore(1)
         self.db = Path(state) / "requests.sqlite"
         self.cache = {}
         self.lock = threading.Lock()
@@ -565,7 +576,7 @@ class Shelf:
         where = (" WHERE id IN (" + ",".join("?" for i in ids) + ")") if ids else ""
         with self.connect() as db:
             return {"items":[dict(j) for j in db.execute(
-                "SELECT id,title,status,progress,note,EXISTS(SELECT 1 FROM direct_books d WHERE d.id=jobs.id) AS direct FROM jobs"
+                "SELECT id,title,status,progress,note,fingerprint LIKE 'file:%' AS local_file,EXISTS(SELECT 1 FROM direct_books d WHERE d.id=jobs.id) AS direct FROM jobs"
                 +where+" ORDER BY rowid DESC LIMIT 50",ids or [])]}
 
     def manage_key(self, action):
@@ -609,7 +620,7 @@ class Shelf:
             total = db.execute("SELECT count(*) FROM jobs"+where,params).fetchone()[0]
             page = min(page,max(1,(total+limit-1)//limit))
             items = [dict(row) for row in db.execute(
-                "SELECT id,title,status,created,progress,note,EXISTS(SELECT 1 FROM direct_books d WHERE d.id=jobs.id) AS direct FROM jobs"+where+
+                "SELECT id,title,status,created,progress,note,fingerprint LIKE 'file:%' AS local_file,EXISTS(SELECT 1 FROM direct_books d WHERE d.id=jobs.id) AS direct FROM jobs"+where+
                 " ORDER BY rowid DESC LIMIT ? OFFSET ?",[*params,limit,(page-1)*limit])]
         return dict(items=items,counts=counts,total=total,page=page,
                     kindle_enabled=kindle_enabled,checks=self.checks.copy(),worker=self.worker_status)
@@ -631,7 +642,7 @@ class Shelf:
         if not isinstance(uid,str):
             raise Problem("Select a request to recheck.")
         with self.connect() as db:
-            updated = db.execute("UPDATE jobs SET status='queued',note='' WHERE id=? AND status='review'",(uid,))
+            updated = db.execute("UPDATE jobs SET status='queued',note='' WHERE id=? AND status='review' AND fingerprint NOT LIKE 'file:%'",(uid,))
             if updated.rowcount != 1:
                 raise Problem("Only requests awaiting review can be rechecked.")
         return {"status":"queued"}
@@ -653,7 +664,88 @@ class Shelf:
             self.update(uid,"review",0,str(exc) if isinstance(exc,Problem)
                         else "Check Z-Library access, file and Calibre")
 
+    def import_file(self, name, stream, size, *, stamp=None):
+        suffix = Path(name).suffix.lower()
+        if suffix not in FORMATS or not 0 < size <= MAX:
+            raise Problem("Choose an EPUB or PDF up to 256 MiB")
+        if not self.file_slot.acquire(blocking=False):
+            raise Problem("A file import is running. Try again shortly.")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / ("book" + suffix)
+                digest = hashlib.sha256()
+                remaining = size
+                with path.open("xb") as out:
+                    while remaining:
+                        chunk = stream.read(min(remaining, 256 * 1024))
+                        if not chunk:
+                            raise Problem("Incomplete file")
+                        digest.update(chunk)
+                        out.write(chunk)
+                        remaining -= len(chunk)
+                if stamp is not None and file_stamp(os.fstat(stream.fileno())) != stamp:
+                    raise Problem("File changed during copy")
+                fp = "file:" + digest.hexdigest()
+                uid = secrets.token_hex(10)
+                title = Path(name).stem.strip()[:240] or "Untitled"
+                with self.connect() as db:
+                    old = db.execute("SELECT id,status,note FROM jobs WHERE fingerprint=?", (fp,)).fetchone()
+                    if old:
+                        if old["status"] != "review" or stamp is not None:
+                            return dict(old, existing=True)
+                        uid = old["id"]
+                        db.execute("UPDATE jobs SET status='importing',note='' WHERE id=?", (uid,))
+                    else:
+                        db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?)",
+                                   (uid,fp,title,"importing",int(time.time()),0,""))
+                try:
+                    validate(path)
+                except Exception:
+                    status, note = "review", "Invalid or incomplete book. Check the file."
+                else:
+                    try:
+                        status, note = self.services.add(path), ""
+                    except Exception:
+                        status, note = "review", "Check Calibre before uploading this file again."
+                self.update(uid,status,100,note)
+                return dict(id=uid,status=status,note=note)
+        finally:
+            self.file_slot.release()
+
+    def scan_inbox(self):
+        # Read-only mount. Wait for two consecutive observations of the same file.
+        if not self.inbox.is_dir():
+            self.observed.clear()
+            return
+        current = {}
+        processed = 0
+        for path in self.inbox.iterdir():
+            if path.name.startswith(".") or path.suffix.lower() not in FORMATS:
+                continue
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX:
+                    continue
+                stamp = file_stamp(info)
+                previous, done = self.observed.get(path,(None,False))
+                current[path] = (stamp, previous == stamp and done)
+                if previous != stamp or done or processed >= 4:
+                    continue
+                with open(path,"rb",opener=lambda p, flags: os.open(p,flags|os.O_NOFOLLOW|os.O_NONBLOCK)) as src:
+                    if file_stamp(os.fstat(src.fileno())) != stamp:
+                        continue
+                    self.import_file(path.name,src,info.st_size,stamp=stamp)
+                current[path] = (stamp, True)
+                processed += 1
+            except (OSError, Problem):
+                continue
+        self.observed = current
+
     def poll(self):
+        try:
+            self.scan_inbox()
+        except OSError:
+            print("Cannot scan /inbox. Check mount permissions.")
         with self.connect() as db:
             direct = db.execute("SELECT d.* FROM direct_books d JOIN jobs j ON j.id=d.id "
                                 "WHERE j.status IN ('queued','downloading')").fetchall()
@@ -774,6 +866,17 @@ class Handler(BaseHTTPRequestHandler):
                 if (self.path not in (PREFIX+"search", PREFIX+"request", PREFIX+"requests")
                         or not self.server.shelf.kindle_auth(header)):
                     return self.reply({"error":"Sign in again or check the Kindle key"},401)
+            if self.path == PREFIX+"upload":
+                lengths = self.headers.get_all("Content-Length") or []
+                if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,10}",lengths[0])
+                        or self.headers.get("Transfer-Encoding")
+                        or self.headers.get_content_type() != "application/octet-stream"):
+                    raise Problem("Invalid file upload")
+                name = url.unquote(self.headers.get("X-File-Name",""))
+                if not re.fullmatch(r"[^/\\\x00-\x1f]{1,255}",name):
+                    raise Problem("Invalid file name")
+                self.connection.settimeout(60)
+                return self.reply(self.server.shelf.import_file(name,self.rfile,int(lengths[0])))
             n = int(self.headers.get("Content-Length",0))
             if not 0 < n <= 2048 or self.headers.get_content_type()!="application/json":
                 return self.reply({"error":"Invalid request"},400)

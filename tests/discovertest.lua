@@ -27,7 +27,7 @@ t.rapidjson={encode=function(a)
         if route=="options" then return {cursor="next",more=true,items={{source="Prowlarr",title="Test",size=1048576,seeders=3,id="a"}}} end
         if route=="second" then return {items={{source="Z-Library",title="Test",filename="Test.epub",format="epub",size=0,id="b"}}} end
         if route=="request" then return {id="x",status="queued"} end
-        return {items={{id="x",title="Test",status="imported",note=""}}}
+        return {items={{id="x",title="Test",status="imported",local_file=1,note=""}}}
     end}
 io.popen=function(cmd)
     assert(cmd:find("https://shelf.test/discover/api/",1,true) and not cmd:find("fakefake",1,true))
@@ -99,6 +99,7 @@ assert(opened)
 opened=false
 D.open(view)
 dialog.item_table[2].callback()
+assert(dialog.item_table[1].text:find("[File]",1,true))
 dialog.item_table[1].callback()
 assert(route=="requests" and opened)
 D.open(view)

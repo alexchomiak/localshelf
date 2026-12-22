@@ -22,6 +22,7 @@ import {
   Activity,
   CloudDownload,
   BookOpen,
+  Upload,
   Inbox,
   LoaderCircle,
   ListFilter,
@@ -73,6 +74,7 @@ const date = (stamp, full = false) =>
 async function api(token, action, data = {}) {
   if (location.protocol !== "https:")
     throw Error("Open the dashboard over HTTPS.");
+  const upload = action === "upload";
   const response = await fetch("/discover/api/" + action, {
     method: "POST",
     credentials: "omit",
@@ -80,11 +82,14 @@ async function api(token, action, data = {}) {
     cache: "no-store",
     headers: {
       ...(token ? { Authorization: "Bearer " + token } : {}),
-      "Content-Type": "application/json",
+      "Content-Type": upload ? "application/octet-stream" : "application/json",
+      ...(upload ? { "X-File-Name": encodeURIComponent(data.name) } : {}),
     },
-    body: JSON.stringify(data),
-    signal: AbortSignal.timeout(95000),
+    body: upload ? data : JSON.stringify(data),
+    signal: AbortSignal.timeout(upload ? 300000 : 95000),
   });
+  if (upload && response.status === 413)
+    throw Error("File exceeds the server upload limit. Use the inbox folder.");
   if (response.status === 401) {
     const error = Error(
       action === "login"
@@ -300,6 +305,8 @@ function KindleKey({ enabled, call, refresh }) {
   );
 }
 function App({ session, logout }) {
+  const fileInput = useRef(null);
+  const [uploading, setUploading] = useState(false);
   const [page, setPage] = useState("overview"),
     [group, setGroup] = useState("all"),
     [num, setNum] = useState(1);
@@ -384,6 +391,25 @@ function App({ session, logout }) {
     setMobile(false);
     select(null);
     window.scrollTo(0, 0);
+  }
+  async function uploadBook(e) {
+    const file = e.target.files[0];
+    e.target.value = "";
+    if (!file || uploading) return;
+    if (!/\.(epub|pdf)$/i.test(file.name) || !file.size || file.size > 256 * 1024 * 1024)
+      return setNotice("Choose an EPUB or PDF up to 256 MiB.");
+    setUploading(true);
+    try {
+      const result = await call("upload", file);
+      setNotice(result.note || (result.existing || result.status === "duplicate"
+        ? "This book has already been imported."
+        : "Book imported into Calibre."));
+    } catch (err) {
+      setNotice(err.message + " Check Requests before retrying.");
+    } finally {
+      setUploading(false);
+      refresh();
+    }
   }
   async function check(name) {
     setChecks((c) => ({ ...c, [name]: true }));
@@ -685,7 +711,15 @@ function App({ session, logout }) {
         <div className="content">
           <div className="heading">
             <h1>{pages[page][0]}</h1>
-            {page !== "discover" && discoverButton}
+            <div className="bookActions">
+              <input type="file" hidden ref={fileInput} accept=".epub,.pdf" onChange={uploadBook} />
+              <button className="secondary" disabled={uploading}
+                onClick={() => fileInput.current.click()}>
+                {uploading ? <Spinner /> : <Upload size={16} />}
+                {uploading ? "Importing…" : "Import book"}
+              </button>
+              {page !== "discover" && discoverButton}
+            </div>
           </div>
           {error && (
             <p role="alert">{error} Displaying the last successful update.</p>
@@ -869,7 +903,7 @@ function App({ session, logout }) {
               <Badge status={selected.status} />
               <p>Requested {date(selected.created, true)}</p>
               <p>
-                {selected.direct ? (
+                {selected.local_file ? "Local file import" : selected.direct ? (
                   "Z-Library direct download"
                 ) : (
                   <>
@@ -881,7 +915,7 @@ function App({ session, logout }) {
                 <p>Downloaded {selected.progress}%</p>
               )}
               {selected.note && <p className="reason">{selected.note}</p>}
-              {selected.status === "review" && (
+              {selected.status === "review" && !selected.local_file && (
                 <p>
                   {selected.direct
                     ? "Check Calibre first. Retrying downloads this file again and may import it."
@@ -899,7 +933,7 @@ function App({ session, logout }) {
             >
               Close
             </button>
-            {(selected.release || selected.status === "review") && (
+            {(selected.release || (selected.status === "review" && !selected.local_file)) && (
               <button
                 disabled={pending === "action"}
                 className="primary"
