@@ -455,6 +455,7 @@ class Shelf:
             conn.execute("""CREATE TABLE IF NOT EXISTS jobs(
                 id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE, title TEXT,
                 status TEXT, created INTEGER, progress INTEGER, note TEXT)""")
+            conn.execute("CREATE TABLE IF NOT EXISTS ignored_inbox(fingerprint TEXT PRIMARY KEY)")
             conn.execute("""CREATE TABLE IF NOT EXISTS direct_books(
                 id TEXT PRIMARY KEY, book TEXT, ext TEXT, origin TEXT)""")
             conn.execute("""CREATE TABLE IF NOT EXISTS calibre_imports(
@@ -777,6 +778,24 @@ class Shelf:
         self.checks[name] = result
         return result
 
+    def delete_request(self, uid):
+        if not isinstance(uid, str) or not uid:
+            raise Problem("Select a request to delete.")
+        with self.lock, self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status,fingerprint FROM jobs WHERE id=?", (uid,)).fetchone()
+            if not row:
+                raise Problem("Request no longer exists. Refresh Requests.")
+            if row["status"] not in ("imported", "duplicate", "review"):
+                raise Problem("Active requests cannot be deleted.")
+            # A read-only inbox may still contain this file after a restart.
+            if row["fingerprint"].startswith("file:"):
+                db.execute("INSERT OR IGNORE INTO ignored_inbox VALUES (?)", (row["fingerprint"],))
+            db.execute("DELETE FROM direct_books WHERE id=?", (uid,))
+            db.execute("DELETE FROM calibre_imports WHERE job=?", (uid,))
+            db.execute("DELETE FROM jobs WHERE id=?", (uid,))
+        return {"deleted": True}
+
     def recheck(self, uid):
         if not isinstance(uid,str):
             raise Problem("Select a request to recheck.")
@@ -840,6 +859,10 @@ class Shelf:
                 uid = secrets.token_hex(10)
                 title = Path(name).stem.strip()[:240] or "Untitled"
                 with self.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if stamp is not None and db.execute(
+                            "SELECT 1 FROM ignored_inbox WHERE fingerprint=?", (fp,)).fetchone():
+                        return {"ignored": True}
                     old = db.execute("SELECT id,status,note FROM jobs WHERE fingerprint=?", (fp,)).fetchone()
                     if old:
                         if old["status"] != "review" or stamp is not None:
@@ -1066,6 +1089,8 @@ class Handler(BaseHTTPRequestHandler):
                 answer = shelf.manage_key(args.get("action"))
             elif self.path == PREFIX+"check":
                 answer = shelf.check(args.get("service"))
+            elif self.path == PREFIX+"delete":
+                answer = shelf.delete_request(args.get("id"))
             elif self.path == PREFIX+"recheck":
                 answer = shelf.recheck(args.get("id"))
             elif self.path == PREFIX+"search":

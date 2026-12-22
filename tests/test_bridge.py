@@ -207,6 +207,11 @@ class Tests(unittest.TestCase):
         self.assertTrue(upload(session)["existing"])
         row=call("requests",{},device)["items"][0]
         self.assertEqual((row["title"],row["status"],row["local_file"]),("Shelf book","imported",1))
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            call("delete",{"id":row["id"]},device)
+        self.assertEqual(denied.exception.code,401)
+        self.assertTrue(call("delete",{"id":row["id"]})["deleted"])
+        self.assertFalse(call("requests",{"ids":[row["id"]]},device)["items"])
         call("kindle-key", {"action":"revoke"})
         with self.assertRaises(urllib.error.HTTPError) as denied:
             call("requests", {}, device)
@@ -237,6 +242,37 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.api.imports,1)
         self.assertEqual(len(restarted.jobs()["items"]),1)
         self.assertEqual((folder / "New name.epub").read_bytes(),original)
+
+        restarted.delete_request(result["id"])
+        again = b.Shelf(self.api,self.path,self.path)
+        again.inbox = folder
+        again.poll()
+        again.poll()
+        self.assertEqual(self.api.imports,1)
+        self.assertFalse(again.jobs()["items"])
+        self.assertEqual((folder / "New name.epub").read_bytes(),original)
+
+    def test_delete_request(self):
+        uid = self.s.request(self.id)["id"]
+        for status in ("queued","submitting","downloading","importing"):
+            self.s.update(uid,status,0)
+            with self.assertRaisesRegex(b.Problem,"Active"):
+                self.s.delete_request(uid)
+        self.s.update(uid,"review",0)
+        self.s.delete_request(uid)
+        self.assertEqual(self.api.tags,["ls-"+uid])
+        self.assertEqual(self.s.dashboard({})["counts"]["all"],0)
+        with self.assertRaises(b.Problem):
+            self.s.delete_request(uid)
+        self.api.zlib = b.ZLibrary("https://fixture.example",b.client,b.read)
+        key=self.s.selection("Z-Library",{"title":"Sample","guid":"sample"},("123","epub"),set())["id"]
+        for status in ("imported","duplicate"):
+            uid=self.s.request(key)["id"]
+            self.s.update(uid,status,100,calibre_id="57")
+            self.s.delete_request(uid)
+            with self.s.connect() as db:
+                for table in ("jobs","direct_books","calibre_imports"):
+                    self.assertIsNone(db.execute("SELECT 1 FROM "+table).fetchone())
 
     def test_inbox_partial_pdf(self):
         self.s.inbox = self.path / "inbox"

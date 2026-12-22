@@ -666,7 +666,14 @@ dialog p,
   padding: 10px;
   border-radius: 6px;
 }
+dialog .delete-request {
+  color: #a52a25;
+  margin-right: auto;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 dialog footer {
+  flex-wrap: wrap;
   margin-top: 23px;
   padding: 20px 0 0;
 }
@@ -768,6 +775,7 @@ dialog footer {
     display: none;
   }
   .side.open {
+    z-index: 6;
     display: flex;
     width: 228px;
   }
@@ -781,7 +789,7 @@ dialog footer {
   .scrim {
     position: fixed;
     inset: 0;
-    z-index: 2;
+    z-index: 5;
   }
   .top {
     height: 58px;

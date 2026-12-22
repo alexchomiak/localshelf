@@ -128,6 +128,12 @@ test("dashboard with isolated sample requests", async (t) => {
     if (path === "api/request" && !body.retry_id)
       return route.fulfill({ json: { id: "old", retry_available: true, status: "review", note: "Transfer missing" } });
     if (path === "api/request") assert.equal(body.retry_id, "old");
+    if (path === "api/delete") {
+      assert.equal(body.id, "1");
+      items.splice(items.findIndex((x) => x.id === body.id), 1);
+      writes.push([path, body.id]);
+      return route.fulfill({ json: { deleted: true } });
+    }
     writes.push([path, body.id]);
     return route.fulfill({ json: { status: "queued" } });
   });
@@ -199,6 +205,18 @@ test("dashboard with isolated sample requests", async (t) => {
   await click("Retry missing transfer");
   await page.getByLabel("Filter by title").waitFor();
   assert.deepEqual(writes[1], ["api/request", "release"]);
+  await click(/The Time Machine/);
+  assert.equal(await page.getByText("Delete request").count(), 0);
+  await page.getByRole("dialog").getByText("Close", { exact: true }).click();
+  await click(/The Secret Garden/);
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await click("Delete request");
+  assert.equal(items.length, 7);
+  page.once("dialog", (dialog) => dialog.accept());
+  await click("Delete request");
+  await page.getByText("Request deleted from history.").waitFor();
+  await page.getByText("The Secret Garden").waitFor({ state: "hidden" });
+  assert.deepEqual(writes.at(-1), ["api/delete", "1"]);
   await page.setViewportSize({ width: 390, height: 844 });
   await click("Open navigation");
   await click("Overview");

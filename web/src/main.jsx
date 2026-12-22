@@ -468,10 +468,19 @@ function App({ session, expire }) {
     }
   }
   async function action(route) {
+    if (route === "delete" && !window.confirm(
+      'Delete “' + selected.title + '” from Local Shelf history? This cannot be undone. Books, files and qBittorrent transfers will stay in place.',
+    )) return;
     searchId.current++;
     setPending("action");
     try {
       const r = await call(route, { id: selected.id, retry_id: selected.retryId });
+      if (route === "delete") {
+        select(null);
+        setNotice("Request deleted from history.");
+        refresh();
+        return;
+      }
       if (r.retry_available) {
         select({ ...selected, retryId: r.id, error: r.note || "" });
         return;
@@ -961,6 +970,15 @@ function App({ session, expire }) {
           )}
           {selected.error && <p role="alert">{selected.error}</p>}
           <footer>
+            {!selected.release && ["review", "imported", "duplicate"].includes(selected.status) && (
+              <button
+                className="delete-request"
+                disabled={pending === "action"}
+                onClick={() => action("delete")}
+              >
+                Delete request
+              </button>
+            )}
             <button
               className="secondary"
               disabled={pending === "action"}

@@ -90,7 +90,8 @@ Copy the configured `localshelf.koplugin` directory into `/mnt/us/koreader/plugi
 - In `web/` with Node 22, run `npm ci`, `npm run build`, then `npm test`. Set `CHROME_PATH` to a Chrome executable or install the Playwright browser with `npx playwright install chromium`. Browser tests intercept all requests with sample data.
 - `make image-test` builds a native image and runs the Python tests offline in Docker. It generates a temporary TLS identity for a loopback API test and runs real Calibre CLI import and duplicate checks against an isolated filesystem library. Remote Calibre authentication, physical Kindle interactions, Prowlarr and qBittorrent remain deployment tests.
 - First try one authorized small EPUB. Verify the request tag, the completed content path, exactly one import and the same title in OPDS. Verify the original still seeds. Confirm a second request returns the prior job. Only then point the connector at your live library.
-- A job in **review** is intentionally not retried automatically. Check qBittorrent, mappings and Calibre before manual intervention. A missing tag or duplicate torrent can cause review after ten minutes. The dashboard can recheck an existing transfer. There is no delete endpoint. A worker restart during import also marks review. The most recent 50 jobs appear on the Kindle.
+- To remove an imported, duplicate or review entry, open **Requests → request details → Delete request** and confirm. Deletion clears Local Shelf history for that request across devices. It leaves files, Calibre books and qBittorrent transfers alone. A new request can submit the same release again. Local file hashes are retained to prevent automatic inbox reimport. Active requests cannot be deleted.
+- A job in **review** is intentionally not retried automatically. Check qBittorrent, mappings and Calibre before manual intervention. A missing tag or duplicate torrent can cause review after ten minutes. The dashboard can recheck an existing transfer. A worker restart during import also marks review. The most recent 50 jobs appear on the Kindle.
 - For rollback, stop the connector, restore the previous plugin and restart KOReader. Preserve state, books and sidecars. Queued torrents remain in qBittorrent. No imported books are removed.
 
 ## Image layout and updates
@@ -116,6 +117,7 @@ All API routes accept JSON POST and return JSON. Except for login, use `Authoriz
 | `/discover/api/kindle-key` | `{"action":"generate"}` or `{"action":"revoke"}` | Admin only. Generation replaces any previous key and returns the new key once. |
 | `/discover/api/dashboard` | `{"page":1,"limit":12,"group":"all","query":""}` | Filtered requests, global counts, worker state and check results |
 | `/discover/api/check` | `{"service":"calibre"}` | Check result for calibre, qbit or prowlarr |
+| `/discover/api/delete` | `{"id":"job-id"}` | Admin only. Removes one inactive request from history |
 | `/discover/api/recheck` | `{"id":"job-id"}` | Queued status for a job awaiting review |
 | `/discover/api/search` | `{"mode":"books","query":"author or title"}` | Title matches with a query per option |
 | `/discover/api/search` | `{"mode":"options","query":"selected title and author"}` | First batch of options, source labels, selection IDs, pending and failed sources |
