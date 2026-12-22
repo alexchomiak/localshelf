@@ -450,6 +450,7 @@ class Shelf:
         self.search_slots = threading.BoundedSemaphore(8)
         self.checks = {}
         self.wake = threading.Event()
+        self.foreground_until = 0
         self.worker_status = "starting"
         with self.connect() as conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS jobs(
@@ -708,16 +709,31 @@ class Shelf:
                 db.execute("INSERT OR REPLACE INTO calibre_imports VALUES (?,?)", (uid,calibre_id))
             db.execute("UPDATE jobs SET status=?,progress=?,note=? WHERE id=?", (status,progress,note,uid))
 
-    def jobs(self, ids=None):
+    def jobs(self, ids=None, foreground=False):
         if ids is not None and (not isinstance(ids,list) or not 1 <= len(ids) <= 50
                                 or not all(isinstance(i,str) for i in ids)):
             raise Problem("Invalid job IDs")
         where = (" WHERE id IN (" + ",".join("?" for i in ids) + ")") if ids else ""
         with self.connect() as db:
-            return {"items":[dict(j) for j in db.execute(
+            items = [dict(j) for j in db.execute(
                 "SELECT id,title,status,progress,note,(SELECT calibre_id FROM calibre_imports WHERE job=jobs.id) AS calibre_id,"
                 "fingerprint LIKE 'file:%' AS local_file,EXISTS(SELECT 1 FROM direct_books d WHERE d.id=jobs.id) AS direct FROM jobs"
-                +where+" ORDER BY rowid DESC LIMIT 50",ids or [])]}
+                +where+" ORDER BY rowid DESC LIMIT 50",ids or [])]
+        if foreground is True and ids and len(ids)==1 and items:
+            job = items[0]
+            if (not job["direct"] and not job["local_file"]
+                    and job["status"] in ("submitting","queued","downloading")):
+                # One shared worker. Renew only while the Kindle sends foreground polls.
+                with self.lock:
+                    now = time.monotonic()
+                    first = self.foreground_until <= now
+                    self.foreground_until = now + 10
+                    if first:
+                        self.wake.set()
+        return {"items":items}
+
+    def poll_interval(self):
+        return 5 if time.monotonic() < self.foreground_until else 30
 
     def manage_key(self, action):
         if action not in ("generate", "revoke"):
@@ -923,10 +939,14 @@ class Shelf:
         with self.connect() as db:
             direct = db.execute("SELECT d.* FROM direct_books d JOIN jobs j ON j.id=d.id "
                                 "WHERE j.status IN ('queued','downloading')").fetchall()
-            pending = db.execute("SELECT * FROM jobs WHERE status IN ('queued','downloading','submitting') "
-                                 "AND id NOT IN (SELECT id FROM direct_books)").fetchall()
         for job in direct:
             self.direct_import(job)
+        self.poll_torrents()
+
+    def poll_torrents(self):
+        with self.connect() as db:
+            pending = db.execute("SELECT * FROM jobs WHERE status IN ('queued','downloading','submitting') "
+                                 "AND id NOT IN (SELECT id FROM direct_books)").fetchall()
         if not pending:
             return
         rows = self.services.transfers()
@@ -943,6 +963,9 @@ class Shelf:
             row = matches[0]
             if len(matches)!=1 or row.get("state") in ("error","missingFiles"):
                 self.update(uid,"review",0,"Check this transfer in qBittorrent")
+                continue
+            if row.get("state")=="queuedDL" and not row["progress"]:
+                self.update(uid,"queued",0)
                 continue
             if row["progress"] < 1 or row.get("amount_left",0) or row["state"] not in (
                     "uploading","stalledUP","queuedUP","pausedUP","stoppedUP","forcedUP"):
@@ -1103,7 +1126,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == PREFIX+"request":
                 answer = shelf.request(args.get("id"),args.get("retry_id"))
             elif self.path == PREFIX+"requests":
-                answer = shelf.jobs(args.get("ids"))
+                answer = shelf.jobs(args.get("ids"), args.get("foreground"))
             else:
                 return self.reply({"error":"Unknown action"},404)
         except Problem as exc:
@@ -1139,15 +1162,23 @@ def main():
     server.auth = auth
 
     def worker():
+        full = True
+        next_full = 0
         while True:
             shelf.wake.clear()
             try:
-                shelf.poll()
+                if full or time.monotonic() >= next_full:
+                    shelf.poll()
+                    next_full = time.monotonic() + 30
+                else:
+                    shelf.poll_torrents()
                 shelf.worker_status = "running"
+                delay = min(shelf.poll_interval(), max(0, next_full-time.monotonic()))
             except Exception:
                 shelf.worker_status = "retrying"
                 print("Worker could not refresh transfers. Retrying in 30 seconds.", flush=True)
-            shelf.wake.wait(30)
+                delay = 30
+            full = shelf.wake.wait(delay)
     threading.Thread(target=worker,daemon=True).start()
     server.serve_forever()
 

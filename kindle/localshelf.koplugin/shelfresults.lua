@@ -68,8 +68,19 @@ function Grid:paintResults(bb,u,hit,rect,label,arrow,pad,bar,foot)
         local x=floor(w*0.11)
         local width=w-2*x
         label(self.waiting,x,h*0.28,width,21,true,"center")
-        label("Z-Library",x,h*0.34,width,16,false,"center",gray)
+        label(self.torrent and "Prowlarr · qBittorrent" or "Z-Library",x,h*0.34,width,16,false,"center",gray)
         local steps={"Waiting to download","Downloading book","Importing into Calibre","Updating your library"}
+        if self.torrent then
+            steps[1]=self.transferStatus=="submitting" and "Waiting for qBittorrent" or "Queued in qBittorrent"
+            if self.percent then
+                steps[2]=self.percent==0 and "Waiting for data" or self.percent==100 and "Finishing download" or "Downloading book"
+                local y=floor(h*0.74)
+                local track=width-u(76)
+                rect(x,y-u(5),track,u(10),line)
+                if self.percent>0 then rect(x,y-u(5),track*self.percent/100,u(10),black) end
+                label(self.percent.."%",x+track,y,u(76),18,true,"right")
+            end
+        end
         for i,text in ipairs(steps) do
             local y=h*0.43+(i-1)*u(52)
             local active=i==self.step

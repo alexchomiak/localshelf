@@ -11,8 +11,9 @@ t.shelflogin={discover=function(host)
         forget=function() stored,origin=nil,nil return true end,
     }
 end}
+local foreground,delay
 local scheduled={}
-function ui:scheduleIn(_,fn) scheduled[#scheduled+1]=fn end
+function ui:scheduleIn(seconds,fn) delay=seconds scheduled[#scheduled+1]=fn end
 function ui:show(d)dialog=d end
 function ui:close(widget)widget.closed=true end
 t.shelfresults={new=function(_,o)
@@ -20,12 +21,13 @@ t.shelfresults={new=function(_,o)
     o.update=function(self,more)self.moreResults=more end
     return o
 end}
-local phase="imported"
+local phase,percent,torrent="imported",nil,false
 function ui:nextTick(fn)fn()end
 function ui:new(d)d.addWidget=function(self,w) self.check=w end d.switchItemTable=function(self,title,rows)self.title=title self.item_table=rows end d.getInputText=function()return d.test end d.onShowKeyboard=function()end return d end
 for _,name in ipairs({"ui/uimanager","ui/widget/infomessage","ui/widget/inputdialog","ui/widget/menu","ui/widget/confirmbox"})do t[name]=ui end
 t.device={screen={getWidth=function()return 600 end}}
 t.rapidjson={encode=function(a)
+    foreground=a.foreground
     release,retry=a.id,a.retry_id
     query=a.query
     route=a.cursor and "second" or a.mode or a.id and "request" or "requests"
@@ -38,7 +40,7 @@ t.rapidjson={encode=function(a)
             return {id="prev",status="review",retry_available=true,note="Transfer missing"}
         end
         if route=="request" then return {id="x",status="queued"} end
-        return {items={{id="x",title="Test",status=phase,local_file=1,note=""}}}
+        return {items={{id="x",title="Test",status=phase,progress=percent,local_file=torrent and 0 or 1,note=""}}}
     end}
 io.popen=function(cmd)
     assert(cmd:find("https://shelf.test/discover/api/",1,true) and not cmd:find("fakefake",1,true))
@@ -157,9 +159,38 @@ results.choose(results.books[1])
 dialog.ok_callback()
 assert(dialog.ok_text=="Retry missing transfer" and dialog.text:find("Transfer missing") and not results.closed)
 dialog.ok_callback()
-assert(release=="a" and retry=="prev" and results.closed)
+assert(release=="a" and retry=="prev" and results.torrent and not results.closed)
+assert(results.transferStatus=="queued")
+opened=false
+torrent=true
+local function poll(state,value)
+    phase,percent=state,value
+    table.remove(scheduled,1)()
+end
+poll("submitting")
+assert(results.step==1 and results.transferStatus=="submitting")
+poll("queued")
+assert(results.step==1 and results.transferStatus=="queued")
+poll("downloading",0)
+assert(results.step==2 and results.percent==0)
+poll("downloading",47)
+assert(results.percent==47 and not opened and foreground and delay==5)
+results.background()
+assert(results.closed)
+table.remove(scheduled,1)()
+D.settings(view)[1].callback()
+dialog.item_table[1].callback()
+results=dialog
+assert(results.torrent and results.percent==47)
+table.remove(scheduled,1)()
+poll("downloading",83)
+assert(results.percent==83)
+poll("importing",100)
+assert(results.step==3 and not results.percent)
+poll("imported",100)
+assert(results.closed and opened)
 D.settings(view)[2].callback()
 dialog.test="new.test"
 dialog.buttons[1][2].callback()
 assert(not stored and saved=="new.test" and dialog.text_type=="password")
-print("Passed Add Book, streaming, confirmation, staged import, background, review and sign-out")
+print("Passed Add Book, streaming, retry, torrent progress, five-second polling, resume, import and sign-out")

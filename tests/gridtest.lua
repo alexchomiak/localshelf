@@ -90,6 +90,11 @@ v.waiting,v.step,v.background="Sample",3,function() opened="background" end
 paint()
 tap(300,665)
 assert(opened=="background")
+v.torrent,v.step,v.transferStatus=true,2,"downloading"
+for _,pct in ipairs({0,47,100}) do v.percent=pct paint() end
+w,h=800,600
+v:onScreenResize()
+paint()
 v.waiting=nil
 w,h=800,600
 v:onScreenResize()

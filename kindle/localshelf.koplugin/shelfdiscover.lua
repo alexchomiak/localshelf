@@ -100,21 +100,6 @@ local function post(view,route,args,done,background,failed,candidate)
         done(r)
     end,background,failed)
 end
-local function requests(view)
-    post(view,"requests",{limit=50},function(r)
-        local rows={}
-        for _,b in ipairs(r.items) do
-            local state=b.status=="downloading" and b.direct~=1 and tostring(b.progress).."%" or b.status
-            rows[#rows+1]={text=state.."  ·  "..(b.local_file==1 and "[File] " or b.direct==1 and "[Z-Library] " or "[Prowlarr] ")..b.title,callback=function()
-                if b.status=="imported" or b.status=="duplicate" then
-                    view.account.refresh(view)
-                else info(b.title.."\n"..state.."\n"..b.note) end
-            end}
-        end
-        if #rows==0 then return info("No requests yet.") end
-        menu("Requests · tap imported to refresh All",rows)
-    end)
-end
 local function watch(view,id)
     if not id then return end
     watched[id]=true
@@ -190,7 +175,22 @@ local function fileRow(b)
         seeds=direct and "" or (b.seeders or 0).." seeds"}
 end
 
-local function waitForBook(view,grid,res,title,finish)
+local function waitForBook(view,grid,res,title,finish,torrent)
+    watched[res.id]=nil
+    grid.waiting,grid.torrent=title,torrent
+    local function display(job)
+        local status=job.status
+        local step=(status=="imported" or status=="duplicate") and 4
+            or status=="importing" and 3 or status=="downloading" and 2 or 1
+        local percent
+        if torrent and step==2 and tonumber(job.progress) then
+            percent=math.max(0,math.min(100,math.floor(tonumber(job.progress))))
+        end
+        if grid.transferStatus~=status or grid.percent~=percent then
+            grid.step,grid.transferStatus,grid.percent=step,status,percent
+            grid:refresh()
+        end
+    end
     local function stop(message)
         if grid.closed then return end
         finish()
@@ -199,7 +199,7 @@ local function waitForBook(view,grid,res,title,finish)
     local failures=0
     local function tick()
         if view.closed or grid.closed then return end
-        post(grid,"requests",{ids={res.id}},function(result)
+        post(grid,"requests",{ids={res.id},foreground=torrent},function(result)
             if grid.closed or view.closed then return end
             local job=result.items and result.items[1]
             if not job or job.id~=res.id then return stop("Request unavailable. Check My Requests.") end
@@ -207,29 +207,49 @@ local function waitForBook(view,grid,res,title,finish)
             if job.status=="review" then
                 return stop(job.note~="" and job.note or "Import needs review. See My Requests.")
             end
-            local done=job.status=="imported" or job.status=="duplicate"
-            local step=done and 4 or job.status=="importing" and 3 or job.status=="downloading" and 2 or 1
-            if grid.step~=step then grid.step=step grid:refresh() end
-            if done then
+            display(job)
+            if grid.step==4 then
                 view.account.syncImported(view,grid,job,finish,stop)
             else
-                UI:scheduleIn(3,tick)
+                UI:scheduleIn(torrent and 5 or 3,tick)
             end
         end,true,function()
             if grid.closed then return end
             failures=failures+1
-            if failures<3 and token then UI:scheduleIn(4,tick)
+            if failures<3 and token then UI:scheduleIn(torrent and 5 or 4,tick)
             else stop("Could not check the download. See My Requests.") end
         end)
     end
-    grid.waiting,grid.step=title,1
     grid.background=function()
         if grid.closed then return end
         finish()
         watch(view,res.id)
     end
-    grid:refresh()
+    display(res)
     UI:scheduleIn(0.4,tick)
+end
+local function requests(view)
+    post(view,"requests",{limit=50},function(r)
+        local rows={}
+        for _,b in ipairs(r.items) do
+            local state=b.status=="downloading" and b.direct~=1 and tostring(b.progress).."%" or b.status
+            rows[#rows+1]={text=state.."  ·  "..(b.local_file==1 and "[File] " or b.direct==1 and "[Z-Library] " or "[Prowlarr] ")..b.title,callback=function()
+                if b.status=="imported" or b.status=="duplicate" then
+                    view.account.refresh(view)
+                elseif b.local_file~=1 and (b.status=="queued" or b.status=="submitting"
+                        or b.status=="downloading" or b.status=="importing") then
+                    local grid=require("shelfresults"):new{account=view.account,books={},match={title=b.title}}
+                    UI:show(grid,"ui")
+                    waitForBook(view,grid,b,b.title,function()
+                        UI:close(grid)
+                        view:refresh()
+                    end,b.direct~=1)
+                else info(b.title.."\n"..state.."\n"..b.note) end
+            end}
+        end
+        if #rows==0 then return info("No requests yet.") end
+        menu("Requests · tap to track or refresh",rows)
+    end)
 end
 local function options(view,book,parent,original)
     local grid
@@ -255,16 +275,8 @@ local function options(view,book,parent,original)
                 if res.status=="review" then
                     return info(res.note and res.note~="" and res.note or "See My Requests for details.")
                 end
-                if row.source=="Z-Library" and res.id then
-                    return waitForBook(view,grid,res,row.name,finish)
-                end
-                finish()
-                if res.status=="imported" or res.status=="duplicate" then
-                    view.account.refresh(view)
-                else
-                    info("Request status: "..res.status)
-                    watch(view,res.id)
-                end
+                if not res.id then return info("Request ID missing. Check My Requests.") end
+                waitForBook(view,grid,res,row.name,finish,row.source~="Z-Library")
             end)
         end
         UI:show(Confirm:new{text=description.."\n"..summary.."\n\nDownload and import into Calibre?",

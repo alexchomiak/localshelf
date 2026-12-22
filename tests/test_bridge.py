@@ -569,6 +569,33 @@ class Tests(unittest.TestCase):
                 provider.download("11", self.path/"blocked", 100)
             self.assertEqual(session.return_value.open.call_count,1)
 
+    def test_foreground_polling(self):
+        uid = self.s.request(self.id)["id"]
+        self.s.wake.clear()
+        with patch.object(b.time,"monotonic",return_value=100) as clock:
+            self.s.jobs([uid])
+            self.s.jobs(["missing"],True)
+            self.assertEqual(self.s.poll_interval(),30)
+            self.s.jobs([uid],True)
+            self.assertTrue(self.s.wake.is_set())
+            self.s.wake.clear()
+            self.assertEqual(self.s.poll_interval(),5)
+            clock.return_value=106
+            self.s.jobs([uid],True)
+            self.assertFalse(self.s.wake.is_set())
+            clock.return_value=111
+            self.assertEqual(self.s.poll_interval(),5)
+            clock.return_value=117
+            self.assertEqual(self.s.poll_interval(),30)
+            with patch.object(self.api,"transfers",return_value=[dict(tags="ls-"+uid,state="queuedDL",progress=0)]):
+                self.s.poll_torrents()
+            self.assertEqual(self.s.jobs([uid])["items"][0]["status"],"queued")
+            self.s.poll_torrents()
+            self.assertEqual(self.s.jobs([uid])["items"][0]["progress"],50)
+            self.s.update(uid,"imported",100)
+            self.s.jobs([uid],True)
+            self.assertEqual(self.s.poll_interval(),30)
+
     def test_flow(self):
         self.assertFalse(self.api.tags)
         result = self.s.request(self.id)
