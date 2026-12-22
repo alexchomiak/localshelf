@@ -244,21 +244,31 @@ local function options(view,book,parent,original)
         if row.detail~="" then description=description.."\n"..row.detail end
         local summary=row.source.." · "..row.kind.." · "..row.sizeText
         if row.seeds~="" then summary=summary.." · "..row.seeds end
+        local function submit(retry)
+            post(grid,"request",{id=row.id,retry_id=retry},function(res)
+                if res.retry_available and res.id then
+                    UI:show(Confirm:new{
+                        text=(res.note or "Previous transfer unconfirmed.").."\n\nCheck qBittorrent and submit again only if the tag is missing?",
+                        ok_text="Retry missing transfer",ok_callback=function() submit(res.id) end})
+                    return
+                end
+                if res.status=="review" then
+                    return info(res.note and res.note~="" and res.note or "See My Requests for details.")
+                end
+                if row.source=="Z-Library" and res.id then
+                    return waitForBook(view,grid,res,row.name,finish)
+                end
+                finish()
+                if res.status=="imported" or res.status=="duplicate" then
+                    view.account.refresh(view)
+                else
+                    info("Request status: "..res.status)
+                    watch(view,res.id)
+                end
+            end)
+        end
         UI:show(Confirm:new{text=description.."\n"..summary.."\n\nDownload and import into Calibre?",
-            ok_text="Request",ok_callback=function()
-                post(grid,"request",{id=row.id},function(res)
-                    if row.source=="Z-Library" and res.id then
-                        return waitForBook(view,grid,res,row.name,finish)
-                    end
-                    finish()
-                    if res.status=="imported" or res.status=="duplicate" then
-                        view.account.refresh(view)
-                    else
-                        info("Request status: "..res.status)
-                        watch(view,res.id)
-                    end
-                end)
-            end})
+            ok_text="Request",ok_callback=function() submit() end})
     end
     grid=require("shelfresults"):new{account=view.account,books={},match=book,choose=choose,moreResults=true,
         source=original and original.source or "Both"}

@@ -717,6 +717,33 @@ class Tests(unittest.TestCase):
                 with self.assertRaisesRegex(b.Problem,"did not accept"):
                     svc.enqueue(location,"ls-test")
 
+    def test_transfer_logs(self):
+        svc=b.Services.__new__(b.Services)
+        svc.prowlarr="https://fixture.example"
+        svc.qbit="https://client.example"
+        svc.api_key=svc.q_key="SECRET"
+        svc.category="localshelf"
+        self.s.services=svc
+        link=svc.prowlarr+"/download?apikey=SECRET"
+        key=self.s.selection("Prowlarr",{"title":"PRIVATE","size":1024},link,set())["id"]
+        for step in ("prowlarr","add"):
+            failure=urllib.error.HTTPError(link,403,"SECRET",{},None)
+            responses=[b'{"localshelf":{}}']
+            if step=="add":
+                responses=[b'[]',*responses,b"d4:test1:ae\r\n"]
+            with patch.object(b,"read",side_effect=[*responses,failure]), patch("sys.stdout",new_callable=io.StringIO) as log:
+                with self.assertRaisesRegex(b.Problem,"HTTP 403"):
+                    self.s.request(key,None if step=="prowlarr" else uid)
+                uid=self.s.jobs()["items"][0]["id"]
+                events=log.getvalue()
+                self.assertIn("ls-"+uid,events)
+                self.assertIn('"stage": "'+step+'"',events)
+                self.assertIn("HTTP 403",events)
+                self.assertNotRegex(events,"SECRET|PRIVATE|https://")
+                if step=="prowlarr":
+                    self.assertNotIn('"stage": "add"',events)
+                    self.assertTrue(self.s.request(key)["retry_available"])
+
     def test_missing_transfer_and_explicit_retry(self):
         with patch.object(self.api,"transfers",return_value=[]):
             result=self.s.request(self.id)

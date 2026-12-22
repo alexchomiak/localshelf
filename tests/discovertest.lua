@@ -1,5 +1,5 @@
 local t=package.loaded
-local dialog,route,opened,query
+local dialog,route,opened,query,release,retry
 local ui={}
 t["ui/widget/checkbutton"]=ui
 local status="200ok"
@@ -26,6 +26,7 @@ function ui:new(d)d.addWidget=function(self,w) self.check=w end d.switchItemTabl
 for _,name in ipairs({"ui/uimanager","ui/widget/infomessage","ui/widget/inputdialog","ui/widget/menu","ui/widget/confirmbox"})do t[name]=ui end
 t.device={screen={getWidth=function()return 600 end}}
 t.rapidjson={encode=function(a)
+    release,retry=a.id,a.retry_id
     query=a.query
     route=a.cursor and "second" or a.mode or a.id and "request" or "requests"
     return "{}" end,
@@ -33,6 +34,9 @@ t.rapidjson={encode=function(a)
         if route=="books" then return {items={{title="Test",author="Author",query="Test Author"}}} end
         if route=="options" then return {cursor="next",more=true,items={{source="Prowlarr",title="Test [PDF]",size=1048576,seeders=3,id="a"}}} end
         if route=="second" then return {items={{source="Z-Library",title="Test",filename="Test.epub",format="epub",size=0,id="b"}}} end
+        if release=="a" and not retry then
+            return {id="prev",status="review",retry_available=true,note="Transfer missing"}
+        end
         if route=="request" then return {id="x",status="queued"} end
         return {items={{id="x",title="Test",status=phase,local_file=1,note=""}}}
     end}
@@ -144,6 +148,16 @@ D.settings(view)[1].callback()
 assert(dialog.item_table[1].text:find("[File]",1,true))
 dialog.item_table[1].callback()
 assert(route=="requests" and opened)
+D.open(view)
+dialog.test="Sample"
+dialog.buttons[1][2].callback()
+local results=dialog
+table.remove(scheduled,1)()
+results.choose(results.books[1])
+dialog.ok_callback()
+assert(dialog.ok_text=="Retry missing transfer" and dialog.text:find("Transfer missing") and not results.closed)
+dialog.ok_callback()
+assert(release=="a" and retry=="prev" and results.closed)
 D.settings(view)[2].callback()
 dialog.test="new.test"
 dialog.buttons[1][2].callback()

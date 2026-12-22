@@ -126,7 +126,7 @@ test("dashboard with isolated sample requests", async (t) => {
         },
       });
     if (path === "api/request" && !body.retry_id)
-      return route.fulfill({ json: { id: "old", retry_available: true, status: "review" } });
+      return route.fulfill({ json: { id: "old", retry_available: true, status: "review", note: "Transfer missing" } });
     if (path === "api/request") assert.equal(body.retry_id, "old");
     writes.push([path, body.id]);
     return route.fulfill({ json: { status: "queued" } });
@@ -195,6 +195,7 @@ test("dashboard with isolated sample requests", async (t) => {
   await click(/Emma/);
   assert.deepEqual(writes, [["api/recheck", "2"]]);
   await click("Request book");
+  await page.getByText("Transfer missing", { exact: true }).waitFor();
   await click("Retry missing transfer");
   await page.getByLabel("Filter by title").waitFor();
   assert.deepEqual(writes[1], ["api/request", "release"]);

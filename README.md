@@ -125,3 +125,9 @@ All API routes accept JSON POST and return JSON. Except for login, use `Authoriz
 | `/discover/api/requests` | `{}` | Latest jobs, progress and review notes |
 
 Upstream references include the [Prowlarr search implementation](https://github.com/Prowlarr/Prowlarr/blob/develop/src/Prowlarr.Api.V1/Search/SearchController.cs), [qBittorrent WebUI API](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29) and [Calibre CLI](https://manual.calibre-ebook.com/generated/en/calibredb.html).
+
+### Troubleshooting a missing torrent
+
+In Unraid, open the Local Shelf container logs and filter for `localshelf.transfer` and the `ls-…` tag in request details. Events show category verification, Prowlarr release retrieval, qBittorrent submission and tag verification. A failure before `add` means no add request went out. A timeout during `add` leaves the outcome uncertain. Check qBittorrent before retrying. Logs omit titles, URLs, credentials and raw service responses.
+
+Recheck looks for a transfer already in qBittorrent. To resubmit a missing transfer, search for the same release again and confirm **Retry missing transfer**. Local Shelf checks the tag first and skips submission if it finds it.

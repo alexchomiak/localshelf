@@ -473,7 +473,7 @@ function App({ session, expire }) {
     try {
       const r = await call(route, { id: selected.id, retry_id: selected.retryId });
       if (r.retry_available) {
-        select({ ...selected, retryId: r.id, error: "" });
+        select({ ...selected, retryId: r.id, error: r.note || "" });
         return;
       }
       setNotice(
@@ -481,7 +481,7 @@ function App({ session, expire }) {
           ? selected.direct
             ? "Direct download queued again."
             : "Recheck queued. No new download was sent."
-          : "Request status: " + statuses[r.status],
+          : r.note || "Request status: " + statuses[r.status],
       );
       go("requests");
       refresh();

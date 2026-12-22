@@ -157,6 +157,15 @@ def search_failure(exc):
     return "Unexpected response"
 
 
+def transfer_log(tag, stage, outcome, exc=None):
+    # Never include upstream text, request bodies, links, filenames or headers.
+    if re.fullmatch(r"ls-[a-f0-9]{20}", tag):
+        event = dict(tag=tag, stage=stage, outcome=outcome)
+        if exc is not None:
+            event["error"] = search_failure(exc)
+        print("localshelf.transfer", json.dumps(event), flush=True)
+
+
 def source(row, prowlarr):
     """Use magnets or Prowlarr-hosted torrent downloads only."""
     if str(row.get("protocol")).lower() != "torrent":
@@ -286,6 +295,7 @@ class Services:
                 data = (exc.headers.get("Location") or "").encode()
         except Exception as exc:
             raise Problem(f"Prowlarr download failed ({search_failure(exc)}). Nothing submitted.") from None
+        data = data.strip()
         if data.startswith(b"d") and data.endswith(b"e"):
             return data
         if data.startswith(b"magnet:?") and len(data)<65536:
@@ -295,15 +305,24 @@ class Services:
         raise Problem("Prowlarr did not return a torrent or magnet. Check indexer redirects. Nothing submitted.")
 
     def enqueue(self, link, tag):
+        transfer_log(tag, "category", "checking")
         try:
             qb = self.qb()
             if self.category not in json.loads(qb("torrents/categories")):
                 raise Problem("Create the dedicated qBittorrent category first")
         except Problem:
+            transfer_log(tag, "category", "login or category failed")
             raise
         except Exception as exc:
+            transfer_log(tag, "category", "failed", exc)
             raise Problem(f"qBittorrent category check failed ({search_failure(exc)}). Nothing submitted.") from None
-        release = self.release(link)
+        transfer_log(tag, "category", "verified")
+        try:
+            release = self.release(link)
+        except Exception as exc:
+            transfer_log(tag, "prowlarr", "failed", exc.__context__ or exc)
+            raise
+        transfer_log(tag, "prowlarr", "magnet" if isinstance(release,str) else "torrent file")
         boundary = secrets.token_hex(20)
         body = bytearray()
         def field(name, content, file=False):
@@ -318,18 +337,27 @@ class Services:
             field("torrents", release, True)
         body.extend(f"--{boundary}--\r\n".encode())
         try:
+            transfer_log(tag, "add", "sending")
             reply = qb("torrents/add", bytes(body), {"Content-Type": "multipart/form-data; boundary=" + boundary})
         except Exception as exc:
-            raise Problem(f"qBittorrent add failed ({search_failure(exc)}). Check the request tag.") from None
+            transfer_log(tag, "add", "failed", exc)
+            hint = {401:"Check authentication.",403:"Check write access and Web UI restrictions.",
+                    409:"Conflict. Check for an existing torrent.",415:"Invalid torrent file."}
+            detail = hint.get(getattr(exc,"code",None),"Check the request tag.")
+            raise Problem(f"qBittorrent add failed ({search_failure(exc)}). {detail}") from None
         if reply.strip() in (b"Ok.", b""):
+            transfer_log(tag, "add", "legacy acknowledgement")
             return
         try:
             result = json.loads(reply)
             counts = [result[k] for k in ("success_count","pending_count","failure_count")]
-            if all(type(n) is int for n in counts) and counts in ([1,0,0],[0,1,0]):
-                return
+            if all(type(n) is int for n in counts):
+                transfer_log(tag, "add", dict(zip(("success","pending","failure"),counts)))
+                if counts in ([1,0,0],[0,1,0]):
+                    return
         except (ValueError, TypeError, KeyError):
             pass
+        transfer_log(tag, "add", "rejected" if reply.strip()==b"Fails." else "no success confirmed")
         raise Problem("qBittorrent did not accept the release. Check for an existing transfer.")
 
     def transfers(self):
@@ -616,8 +644,11 @@ class Shelf:
                                                                "qBittorrent did not accept", "Create the dedicated",
                                                                "qBittorrent login failed"))))
                     if not eligible:
-                        return {"id":uid,"status":old["status"]}
+                        if not isinstance(link,tuple):
+                            transfer_log("ls-"+uid, "existing", old["status"])
+                        return dict(old) if old["status"]=="review" else {"id":uid,"status":old["status"]}
                     if retry_id!=uid:
+                        transfer_log("ls-"+uid, "existing", "awaiting retry confirmation")
                         return dict(old, retry_available=True)
                     changed = db.execute("UPDATE jobs SET status='submitting',note='',created=? "
                                          "WHERE id=? AND status='review'", (int(time.time()),uid))
@@ -645,19 +676,25 @@ class Shelf:
                 self.update(uid,"review",0,old["note"])
                 raise Problem("Could not verify the previous transfer. Nothing submitted.") from None
             if matches:
+                transfer_log(tag, "retry", "existing tag found")
                 self.update(uid,"queued",0)
                 self.wake.set()
                 return {"id":uid,"status":"queued"}
         try:
+            transfer_log(tag, "submit", "retry" if old else "new")
             self.services.enqueue(link, tag)
         except Exception as exc:
+            transfer_log(tag, "submit", "review", None if isinstance(exc,Problem) else exc)
             note = str(exc) if isinstance(exc,Problem) else "Could not submit. Check the qBittorrent tag."
             self.update(uid,"review",0,note)
             raise Problem(note) from None
         # A successful HTTP response alone does not prove a transfer was added.
         try:
-            verified = len(tagged(self.services.transfers(),uid)) == 1
-        except Exception:
+            matches = tagged(self.services.transfers(),uid)
+            verified = len(matches) == 1
+            transfer_log(tag, "verify", {"matches":len(matches)})
+        except Exception as exc:
+            transfer_log(tag, "verify", "lookup failed", exc)
             verified = False
         status = "queued" if verified else "submitting"
         self.update(uid,status,0,"" if verified else "Waiting for qBittorrent to show the request tag.")
@@ -877,6 +914,7 @@ class Shelf:
             matches = tagged(rows,uid)
             if not matches:
                 if time.time()-job["created"] > (90 if job["status"]=="submitting" else 600):
+                    transfer_log("ls-"+uid, "poll", "tag missing")
                     self.update(uid,"review",0,"Transfer missing. Check tag, category or duplicates")
                 continue
             row = matches[0]
@@ -1083,7 +1121,7 @@ def main():
                 shelf.worker_status = "running"
             except Exception:
                 shelf.worker_status = "retrying"
-                print("Worker could not refresh transfers. Retrying in 30 seconds.")
+                print("Worker could not refresh transfers. Retrying in 30 seconds.", flush=True)
             shelf.wake.wait(30)
     threading.Thread(target=worker,daemon=True).start()
     server.serve_forever()
