@@ -1,0 +1,182 @@
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import ssl
+import threading
+import urllib.error
+import urllib.request
+import unittest
+import zipfile
+from pathlib import Path, PurePosixPath
+from unittest.mock import patch
+
+from server import bridge as b
+
+
+def epub(path):
+    with zipfile.ZipFile(path, "w") as f:
+        f.writestr("mimetype", "application/epub+zip")
+        f.writestr("META-INF/container.xml", '''<?xml version="1.0"?>
+        <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+        <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+        </container>''')
+        f.writestr("content.opf", '''<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="id">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Test Orchard</dc:title>
+        <dc:creator>Sample Writer</dc:creator><dc:identifier id="id">test-id</dc:identifier>
+        <dc:language>en</dc:language></metadata>
+        <manifest><item id="text" href="text.xhtml" media-type="application/xhtml+xml"/></manifest>
+        <spine><itemref idref="text"/></spine></package>''')
+        f.writestr("text.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body>Fixture</body></html>')
+
+
+class Fake:
+    root = PurePosixPath("/data/books")
+
+    def __init__(self):
+        self.tags = []
+        self.imports = 0
+        self.progress = 0.5
+
+    def search(self, term):
+        return [({"size": 1500, "title":"Test Orchard","guid":"stable"}, "magnet:?xt=urn:btih:sample")]
+
+    def enqueue(self, link, tag):
+        self.tags.append(tag)
+
+    def transfers(self):
+        return [dict(tags=self.tags[0],progress=self.progress,state="stalledUP",
+                     content_path="/data/books/test.epub")]
+
+    def add(self, path):
+        self.imports += 1
+        assert path.name=="book.epub"
+        return "imported"
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)
+        self.api = Fake()
+        self.s = b.Shelf(self.api,self.path,self.path)
+        self.id = self.s.search("Orchard")["items"][0]["id"]
+
+    @unittest.skipUnless(os.getenv("RUN_CALIBRE_TEST"),"Docker loopback test")
+    def test_tls_api(self):
+        cert, key = self.path/"test.crt", self.path/"test.key"
+        subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes",
+                        "-subj","/CN=localhost","-addext","subjectAltName=IP:127.0.0.1",
+                        "-days","1","-keyout",str(key),"-out",str(cert)],check=True,capture_output=True)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert,key)
+        server=b.ThreadingHTTPServer(("127.0.0.1",0),b.Handler)
+        server.socket=ctx.wrap_socket(server.socket,server_side=True)
+        server.auth=b"Bearer fixture"
+        server.shelf=self.s
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        trust=ssl.create_default_context(cafile=str(cert))
+        def call(action,payload,auth="Bearer fixture"):
+            req=urllib.request.Request("https://127.0.0.1:%d/discover/api/"%server.server_port+action,
+                data=json.dumps(payload).encode(),headers={"Authorization":auth,"Content-Type":"application/json"})
+            with urllib.request.urlopen(req,context=trust,timeout=5) as response:
+                return json.load(response)
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            call("search",{"query":"Sample"},"Bearer incorrect")
+        self.assertEqual(e.exception.code,401)
+        key=call("search",{"query":"Sample"})["items"][0]["id"]
+        self.assertEqual(call("request",{"id":key})["status"],"queued")
+        self.assertEqual(call("requests",{})["items"][0]["title"],"Test Orchard")
+
+    def test_flow(self):
+        self.assertFalse(self.api.tags)
+        result = self.s.request(self.id)
+        self.assertEqual(result,self.s.request(self.id))
+        self.assertEqual(len(self.api.tags),1)
+        self.s.poll()
+        self.assertEqual(self.s.jobs()["items"][0]["progress"],50)
+        self.api.progress = 1
+        file = self.path/"test.epub"
+        epub(file)
+        original = file.read_bytes()
+        self.s = b.Shelf(self.api,self.path,self.path)
+        self.s.poll()
+        self.s.poll()
+        self.assertEqual(self.api.imports,1)
+        self.assertEqual(self.s.jobs()["items"][0]["status"],"imported")
+        self.assertEqual(file.read_bytes(),original)
+        self.assertNotIn(b"magnet:",self.s.db.read_bytes())
+
+    def test_invalid(self):
+        self.s.request(self.id)
+        self.api.progress = 1
+        (self.path/"test.epub").write_bytes(b"partial")
+        self.s.poll()
+        self.assertEqual(self.api.imports,0)
+        self.assertEqual(self.s.jobs()["items"][0]["status"],"review")
+
+    def test_path_mapping(self):
+        root = self.api.root
+        folder = self.path/"folder"
+        folder.mkdir()
+        for p in ["../x","/data/other/foo","/data/books/../x","/data/books","/data/books/folder"]:
+            with self.assertRaises(b.Problem):
+                b.book_file(p,root,self.path)
+        epub(folder/"a.epub")
+        epub(folder/"b.epub")
+        with self.assertRaises(b.Problem):
+            b.book_file("/data/books/folder",root,self.path)
+        (folder/"link.pdf").symlink_to(self.path/"requests.sqlite")
+        with self.assertRaises(b.Problem):
+            b.book_file("/data/books/folder/link.pdf",root,self.path)
+
+    def test_sources(self):
+        origin="https://index.example"
+        for u in ["http://index.example/a","https://index.example.bad/a","file:///tmp/a"]:
+            self.assertIsNone(b.source(dict(protocol="torrent",downloadUrl=u),origin))
+        with patch.dict(os.environ,{"QBIT_URL":"http://qbit.local"}):
+            with self.assertRaises(b.Problem):
+                b.endpoint("QBIT_URL")
+        with self.assertRaises(b.Problem):
+            self.s.request("unknown")
+        self.assertNotIn("magnet:",json.dumps(self.s.search("sample")))
+
+    def test_api_calls(self):
+        services=b.Services.__new__(b.Services)
+        services.qbit="https://qbit.example"
+        services.category="localshelf"
+        services.q_user=services.q_pass="fixture"
+        with patch.object(b,"read",side_effect=[b"Ok.",b'{"localshelf":{}}',b"Ok."]) as mock:
+            services.enqueue("magnet:?xt=urn:btih:sample","ls-123")
+            _,address,payload,headers=mock.call_args.args
+            self.assertTrue(address.endswith("/torrents/add"))
+            self.assertIn(b"ls-123",payload)
+            self.assertIn(b"localshelf",payload)
+            self.assertNotIn(b"fixture",payload)
+
+    @unittest.skipUnless(shutil.which("calibredb") and os.getenv("RUN_CALIBRE_TEST"),"Docker image test")
+    def test_real_calibre(self):
+        path=self.path/"fixture.epub"
+        epub(path)
+        library=self.path/"library"
+        library.mkdir()
+        services=b.Services.__new__(b.Services)
+        services.calibre="https://unused.example"
+        services.library="test"
+        services.cal_user=services.cal_pass="dummy"
+        actual=subprocess.run
+        def local(command,**kw):
+            # Swap only the remote connection options for a throwaway library.
+            return actual(command[:3]+[str(library),command[-1]],**kw)
+        with patch.object(b.subprocess,"run",side_effect=local):
+            self.assertEqual(services.add(path),"imported")
+            self.assertEqual(services.add(path),"duplicate")
+        self.assertEqual(len(list(library.rglob("*.epub"))),1)
+
+
+if __name__=="__main__":
+    unittest.main()

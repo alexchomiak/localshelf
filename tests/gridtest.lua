@@ -1,0 +1,54 @@
+local t=package.loaded
+local opened,dialog,closed
+local noop=function()end
+local w,h=600,800
+local obj={new=function(self,o) o.key_events={} setmetatable(o,{__index=self}) if o.init then o:init() end return o end,
+ extend=function(self,o)return setmetatable(o,{__index=self}) end,getWidth=function()return w end,getHeight=function()return h end,
+ getFace=noop,paintTo=noop,free=noop,getSize=function()return {w=65,h=20}end,paintRect=noop,paintBorder=noop,onShowKeyboard=noop,
+ close=function(_,widget) if widget~=dialog then closed=true end end,setDirty=noop,nextTick=function(_,fn)fn()end,showReader=function(_,p)opened=p end,show=function(_,d)dialog=d end}
+for _,id in ipairs({"ui/uimanager","ui/widget/container/inputcontainer","ui/geometry","ui/gesturerange","ui/widget/textwidget","ui/font","ui/widget/imagewidget","ffi/blitbuffer","apps/reader/readerui","ui/widget/inputdialog"})do t[id]=obj end
+t.device={screen=obj}
+t["ui/widget/booklist"]={getBookInfo=function(p) return {status=p==2 and "complete" or "reading",percent_finished=0.57} end}
+t.readhistory={hist={{file=2,time=500}}}
+t["apps/filemanager/filemanagerbookinfo"]={getCoverImage=function(_,_,p) if p~=1 then return obj end end}
+local tasks={}
+obj.scheduleIn=function(_,delay,fn)tasks[#tasks+1]=fn end
+local V=require("shelfview")
+local books={}
+for i=1,13 do books[i]={title="Title "..i,author="A"..i,path=i,format="epub",time=i} end
+local v=V:new{owner={},books=books,more=noop}
+local function paint() v:paintTo(obj) end
+local function tap(x,y) v:onShelfTap(nil,{pos={x=x,y=y}}) paint() end
+paint()
+assert(#tasks==1 and not next(v.images))
+table.remove(tasks,1)()
+assert(v.images[2] and not v.images[13])
+paint()
+assert(#tasks==1)
+assert(v.pages==3 and v.selected[1].path==2 and books[2].badge=="Read" and books[13].badge=="57%")
+-- Grid gutters, outer margins, whitespace and casual downward drags stay inert.
+for _,point in ipairs({{1,180},{201,244},{90,434},{590,235},{80,37},{290,780},{200,125}}) do
+    tap(point[1],point[2])
+    assert(not opened and not closed)
+end
+v:onShelfSwipe(nil,{direction="south"})
+v:onBack()
+assert(not closed)
+tap(555,90) tap(10,335)
+assert(not closed and not opened and not v.popup)
+v:onShelfSwipe(nil,{direction="west"}) paint() assert(v.page==2)
+tap(415,91) tap(350,310) assert(#v.selected==1 and v.page==1)
+tap(85,91) assert(#v.selected==13)
+tap(555,90) tap(480,200) assert(v.cols==1 and v.per==5)
+tap(550,91) tap(480,149) assert(v.cols==3)
+tap(460,35) dialog.getInputText=function()return "Title 13" end dialog.buttons[1][2].callback() paint()
+assert(#v.selected==1)
+tap(400,400) assert(not opened and not closed)
+tap(90,202) assert(opened==13 and closed)
+closed=false
+tap(24,33) assert(closed)
+w,h=800,600 v:onScreenResize() paint() assert(v.cols==4)
+v:onCloseWidget()
+for _,fn in ipairs(tasks) do fn() end
+assert(not next(v.images))
+print("Passed grid, fallback, progress, recent, paging, filter, list, search, open and rotation")

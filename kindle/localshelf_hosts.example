@@ -1,0 +1,4 @@
+return {
+    calibre="books.example.org",
+    discover="discover.example.org",
+}
