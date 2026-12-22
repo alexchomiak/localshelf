@@ -14,6 +14,9 @@ import urllib.request as http
 import urllib.error
 
 
+USER_AGENT = "LocalShelf/1.0"
+
+
 class DownloadProblem(ValueError):
     """Only fixed messages suitable for the request history."""
 
@@ -108,7 +111,7 @@ class ZLibrary:
         address = self.base + path
         for attempt in range(2):
             try:
-                body = self.read(client, address, form, {"User-Agent": "LocalShelf/1.0"})
+                body = self.read(client, address, form, {"User-Agent": USER_AGENT})
                 return json.loads(body)
             except urllib.error.HTTPError as exc:
                 with exc:
@@ -117,6 +120,12 @@ class ZLibrary:
                     if (attempt == 0 and exc.code in (307, 308) and location
                             and url.urljoin(address, location) == address):
                         continue
+                    if path == "/rpc.php":
+                        exc.provider_stage = "login"
+                    elif path == "/eapi/user/profile":
+                        exc.provider_stage = "profile check"
+                    elif path.endswith("/file"):
+                        exc.provider_stage = "file authorization after login"
                     raise
 
     def session(self):
@@ -240,10 +249,17 @@ class ZLibrary:
                 if external is None:
                     external = http.build_opener(http.ProxyHandler({}),NoFileRedirect(),FileHandler())
             try:
-                response = (external or client).open(http.Request(address),timeout=45)
+                request = http.Request(address, headers={"User-Agent":USER_AGENT})
+                response = (external or client).open(request,timeout=45)
             except urllib.error.HTTPError as exc:
                 with exc:
                     if exc.code not in (301,302,303,307,308) or not exc.headers.get("Location"):
+                        if not self.credentials:
+                            exc.provider_stage = "anonymous file transfer"
+                        elif external is not None:
+                            exc.provider_stage = "external file transfer after login"
+                        else:
+                            exc.provider_stage = "file transfer after login"
                         raise
                     address = url.urljoin(address,exc.headers["Location"])
                 continue

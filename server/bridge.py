@@ -842,6 +842,12 @@ class Shelf:
         except Exception as exc:
             if isinstance(exc, (Problem, DownloadProblem)):
                 note = str(exc)
+            elif stage == "Z-Library download" and isinstance(exc, urllib.error.HTTPError):
+                step = getattr(exc,"provider_stage","download")
+                note = f"Z-Library {step} failed (HTTP {exc.code})."
+                if step == "anonymous file transfer":
+                    note += " No account configured in this container."
+                transfer_log("ls-"+uid, "zlibrary."+step, "failed", exc)
             elif stage == "Book validation":
                 note = "Book validation failed. The received file is invalid or incomplete."
             elif stage == "Calibre import":

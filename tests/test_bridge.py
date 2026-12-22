@@ -542,6 +542,37 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(b.DownloadProblem,"Unsafe"):
                 z.PublicHTTPS("cdn.example").connect()
 
+    def test_provider_http_stages(self):
+        base="https://fixture.example"
+        def denied():
+            return urllib.error.HTTPError(base+"/SECRET",403,"PRIVATE",{},io.BytesIO(b"SECRET"))
+        for step in ("login","profile check","file authorization after login",
+                     "file transfer after login","external file transfer after login","anonymous file transfer"):
+            with self.subTest(step=step):
+                anonymous=step.startswith("anonymous")
+                provider=self.api.zlib=b.ZLibrary(base,b.client,b.read,None if anonymous else ("user","SECRET"))
+                key=self.s.selection("Z-Library",{"title":"PRIVATE","guid":step},
+                                     ("123" if anonymous else "123:abc","epub"),set())["id"]
+                uid=self.s.request(key)["id"]
+                def read(client,address,*args):
+                    if address.endswith("/rpc.php") and step!="login":
+                        return b'{"response":{}}'
+                    if address.endswith("/profile") and step!="profile check":
+                        return b'{"success":1,"user":{}}'
+                    if address.endswith("/file") and "transfer" in step:
+                        host="https://cdn.example" if step.startswith("external") else base
+                        return json.dumps({"success":1,"file":{"downloadLink":host+"/SECRET"}})
+                    raise denied()
+                provider.read=read
+                with patch.object(urllib.request.OpenerDirector,"open",side_effect=denied()), patch("sys.stdout",new_callable=io.StringIO) as log:
+                    self.s.poll()
+                job=self.s.jobs([uid])["items"][0]
+                self.assertEqual(job["status"],"review")
+                self.assertIn(step+" failed (HTTP 403)",job["note"])
+                self.assertIn(step,log.getvalue())
+                self.assertNotRegex(log.getvalue()+job["note"],"PRIVATE|SECRET|https://")
+                self.assertEqual(self.api.imports,0)
+
     def test_provider_rejects_redirect_and_failed_profile(self):
         base="https://fixture.example"
         for target in ("https://other.example/rpc.php",base+"/other","http://fixture.example/rpc.php"):
