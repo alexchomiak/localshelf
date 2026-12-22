@@ -97,10 +97,11 @@ function A.covers(view)
     end
     UI:scheduleIn(0.4,poll)
 end
-local function work(view,label,task,success)
-    if job then return info("A catalog request is already running.") end
-    A.dropCovers(view)
+local function work(view,label,task,success,background,failed)
+    if not background and job then return info("A catalog request is already running.") end
+    if not background then A.dropCovers(view) end
     local dir=workspace()
+    if not dir and failed then return failed() end
     if not dir then return info("Cannot create a temporary workspace.") end
     local j={dir=dir,view=view}
     j.pid=util.runInSubProcess(function()
@@ -108,19 +109,21 @@ local function work(view,label,task,success)
         if not ok and not errors[value] then value="feed" end
         S.save(dir.."/reply",{ok=ok,value=value})
     end)
-    if not j.pid then clean(dir) return info("Unable to start catalog worker.") end
-    job=j
-    view.busy=label
-    view:refresh()
+    if not j.pid then clean(dir) if failed then return failed() end return info("Unable to start catalog worker.") end
+    if not background then
+        job=j
+        view.busy=label
+        view:refresh()
+    end
     local function poll()
-        if job~=j then return end
+        if not background and job~=j then return end
         if not util.isSubProcessDone(j.pid) then UI:scheduleIn(0.35,poll) return end
-        job=nil
+        if not background then job=nil end
         local ok,r=pcall(S.load,dir.."/reply")
         clean(dir)
         if view.closed then return end
-        view.busy=nil
-        view:refresh()
+        if not background then view.busy=nil view:refresh() end
+        if failed and (not ok or not r or not r.ok) then return failed() end
         if not ok or not r then return info("Transfer interrupted. Please retry.") end
         if not r.ok then return info(errors[r.value] or errors.feed) end
         success(r.value)
@@ -210,6 +213,8 @@ function A.view(owner,more)
     local view
     view=require("shelfview"):new{owner=owner,books=Catalog.merge(S.books(),showall and library or nil),
         all=showall,account=A,more=function() more(view) end}
+    local discover=package.loaded.shelfdiscover
+    if discover and discover.resume then discover.resume(view) end
     return view
 end
 A.work=work

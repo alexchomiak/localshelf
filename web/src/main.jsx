@@ -358,6 +358,8 @@ function App({ session, logout }) {
     }
   }, [notice]);
   function go(p, filter = "all") {
+    setPending("");
+    searchId.current++;
     setPage(p);
     setQuery("");
     setTerm("");
@@ -387,21 +389,31 @@ function App({ session, logout }) {
     setPending("search");
     setResults(null);
     try {
-      const r = await call("search", { query: q });
-      if (sequence === searchId.current) setResults({ ...r, q });
+      let cursor;
+      const items = [];
+      do {
+        const r = await call("search", { mode: "options", query: q, cursor });
+        if (sequence !== searchId.current) return;
+        items.push(...r.items);
+        setResults({ ...r, items: [...items], q });
+        cursor = r.more ? r.cursor : null;
+      } while (cursor);
     } catch (err) {
       setNotice(err.message);
     } finally {
-      setPending("");
+      if (sequence === searchId.current) setPending("");
     }
   }
   async function action(route) {
+    searchId.current++;
     setPending("action");
     try {
       const r = await call(route, { id: selected.id });
       setNotice(
         route === "recheck"
-          ? "Recheck queued. No new download was sent."
+          ? selected.direct
+            ? "Direct download queued again."
+            : "Recheck queued. No new download was sent."
           : "Request status: " + statuses[r.status],
       );
       go("requests");
@@ -539,7 +551,7 @@ function App({ session, logout }) {
                 <span>{b.title}</span>
               </span>
               <span>
-                {b.status === "downloading" ? (
+                {b.status === "downloading" && !b.direct ? (
                   <span className="transfer">
                     <progress value={b.progress} max="100" />
                     {b.progress}%
@@ -690,7 +702,7 @@ function App({ session, logout }) {
                     <p>
                       {data.counts.review
                         ? "Some requests need attention. Check the import notes before trying again."
-                        : "Completed books are copied into Calibre. The original files stay in qBittorrent."}
+                        : "Completed books are imported into Calibre. Torrents stay in qBittorrent for seeding."}
                     </p>
                     <button
                       className="text"
@@ -763,6 +775,9 @@ function App({ session, logout }) {
                     </small>
                   )}
                 </header>
+                {results?.failed?.length > 0 && (
+                  <p role="alert">Unavailable: {results.failed.join(", ")}</p>
+                )}
                 {results?.items.length ? (
                   results.items.map((b) => (
                     <button
@@ -772,10 +787,19 @@ function App({ session, logout }) {
                     >
                       <Book title={b.title} />
                       <span className="grow">
-                        <strong>{b.title}</strong>
+                        <strong>{b.filename || b.title}</strong>
                         <small>
-                          {(b.size / 1048576).toFixed(1)} MiB · {b.seeders}{" "}
-                          seeds
+                          <span className="badge">
+                            {b.source || "Prowlarr"}
+                          </span>{" "}
+                          {b.indexer || b.author} ·{" "}
+                          {b.size
+                            ? (b.size / 1048576).toFixed(1) + " MiB"
+                            : "Size unknown"}{" "}
+                          ·{" "}
+                          {b.source === "Z-Library"
+                            ? b.format.toUpperCase()
+                            : b.seeders + " seeds"}
                         </small>
                       </span>
                       <ChevronRight />
@@ -793,7 +817,7 @@ function App({ session, logout }) {
                     text={
                       results
                         ? "Try another title or check your configured indexers."
-                        : "Search Prowlarr and select one authorized release to review before requesting."
+                        : "Search configured sources and select one authorized release to review before requesting."
                     }
                   />
                 )}
@@ -805,7 +829,7 @@ function App({ session, logout }) {
       {selected && (
         <Dialog
           close={() => {
-            if (!pending) select(null);
+            if (pending !== "action") select(null);
           }}
         >
           <div className="eyebrow">
@@ -814,26 +838,38 @@ function App({ session, logout }) {
           <h2 id="dialog-title">{selected.title}</h2>
           {selected.release ? (
             <p>
-              {(selected.size / 1048576).toFixed(1)} MiB · {selected.seeders}{" "}
-              seeds. This will send the release to qBittorrent for download and
-              automatic Calibre import.
+              {selected.filename || selected.title} ·{" "}
+              {selected.source || "Prowlarr"} ·{" "}
+              {selected.size
+                ? (selected.size / 1048576).toFixed(1) + " MiB"
+                : "Size unknown"}
+              .
+              {selected.source === "Z-Library"
+                ? " Download directly and import into Calibre?"
+                : " Send to qBittorrent for download and automatic Calibre import?"}
             </p>
           ) : (
             <>
               <Badge status={selected.status} />
               <p>Requested {date(selected.created, true)}</p>
               <p>
-                qBittorrent tag <code>ls-{selected.id}</code>
+                {selected.direct ? (
+                  "Z-Library direct download"
+                ) : (
+                  <>
+                    qBittorrent tag <code>ls-{selected.id}</code>
+                  </>
+                )}
               </p>
-              {selected.status === "downloading" && (
+              {selected.status === "downloading" && !selected.direct && (
                 <p>Downloaded {selected.progress}%</p>
               )}
               {selected.note && <p className="reason">{selected.note}</p>}
               {selected.status === "review" && (
                 <p>
-                  Check Calibre first. Rechecking looks for the existing
-                  transfer and may retry its import. It won’t start another
-                  download.
+                  {selected.direct
+                    ? "Check Calibre first. Retrying downloads this file again and may import it."
+                    : "Check Calibre first. Rechecking looks for the existing transfer and may retry its import. It won’t start another download."}
                 </p>
               )}
             </>
@@ -842,19 +878,23 @@ function App({ session, logout }) {
           <footer>
             <button
               className="secondary"
-              disabled={!!pending}
+              disabled={pending === "action"}
               onClick={() => select(null)}
             >
               Close
             </button>
             {(selected.release || selected.status === "review") && (
               <button
-                disabled={!!pending}
+                disabled={pending === "action"}
                 className="primary"
                 onClick={() => action(selected.release ? "request" : "recheck")}
               >
-                {pending ? <Spinner /> : null}
-                {selected.release ? "Request book" : "Recheck transfer"}
+                {pending === "action" ? <Spinner /> : null}
+                {selected.release
+                  ? "Request book"
+                  : selected.direct
+                    ? "Retry download"
+                    : "Recheck transfer"}
               </button>
             )}
           </footer>

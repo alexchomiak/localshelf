@@ -2,6 +2,7 @@
 !Dockerfile
 !server/
 !server/*.py
+!server/SHELFBRIDGE-LICENSE
 !web/
 !web/package*.json
 !web/index.html

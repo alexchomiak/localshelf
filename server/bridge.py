@@ -21,6 +21,11 @@ import urllib.request as http
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+if __package__:
+    from .zlibrary import ZLibrary
+else:
+    from zlibrary import ZLibrary
+
 MAX = 256 * 1024 * 1024
 PREFIX = "/discover/api/"
 STATIC = Path(__file__).parent / "static"
@@ -64,13 +69,13 @@ def client():
                              http.HTTPCookieProcessor(CookieJar()))
 
 
-def read(opener, address, data=None, headers=None):
+def read(opener, address, data=None, headers=None, timeout=45):
     if not address.startswith("https://"):
         raise Problem("HTTPS required")
     if isinstance(data, dict):
         data = url.urlencode(data).encode()
     req = http.Request(address, data=data, headers=headers or {})
-    with opener.open(req, timeout=45) as response:
+    with opener.open(req, timeout=timeout) as response:
         body = response.read(8 * 1024 * 1024 + 1)
         if len(body) > 8 * 1024 * 1024:
             raise Problem("Upstream response too large")
@@ -95,6 +100,12 @@ def source(row, prowlarr):
 
 class Services:
     def __init__(self):
+        self.zlib = None
+        if os.getenv("ZLIBRARY_URL"):
+            credentials = None
+            if any((Path("/run/secrets") / n).exists() for n in ("zlibrary_email","zlibrary_password")):
+                credentials = (secret("zlibrary_email"), secret("zlibrary_password"))
+            self.zlib = ZLibrary(endpoint("ZLIBRARY_URL"),client,read,credentials)
         self.prowlarr = endpoint("PROWLARR_URL")
         self.qbit = endpoint("QBIT_URL")
         self.calibre = endpoint("CALIBRE_URL")
@@ -115,6 +126,27 @@ class Services:
         result = read(client(), self.prowlarr + "/api/v1/search?" + url.urlencode(params, doseq=True),
                       headers={"X-Api-Key": self.api_key})
         return [(row, source(row, self.prowlarr)) for row in json.loads(result)]
+
+    def pages(self, term, indexer):
+        seen = set()
+        for offset in range(0, 3000, 100):
+            params = dict(query=term, categories=7020, indexerIds=indexer,
+                          type="search", limit=100, offset=offset)
+            payload = read(client(), self.prowlarr + "/api/v1/search?" + url.urlencode(params),
+                           headers={"X-Api-Key": self.api_key})
+            rows = json.loads(payload)
+            fresh = []
+            for row in rows:
+                link = source(row, self.prowlarr)
+                identity = row.get("infoHash") or row.get("guid") or link
+                if identity and identity not in seen:
+                    seen.add(identity)
+                    fresh.append((row, link))
+            if not fresh:
+                return
+            yield fresh
+            if len(rows) < 100:
+                return
 
     def qb(self):
         opener = client()
@@ -235,12 +267,17 @@ class Shelf:
         self.db = Path(state) / "requests.sqlite"
         self.cache = {}
         self.lock = threading.Lock()
+        self.ready = threading.Condition(self.lock)
+        self.streams = {}
+        self.search_slots = threading.BoundedSemaphore(8)
         self.checks = {}
         self.worker_status = "starting"
         with self.connect() as conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS jobs(
                 id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE, title TEXT,
                 status TEXT, created INTEGER, progress INTEGER, note TEXT)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS direct_books(
+                id TEXT PRIMARY KEY, book TEXT, ext TEXT, origin TEXT)""")
             conn.execute("""CREATE TABLE IF NOT EXISTS kindle_key(
                 slot INTEGER PRIMARY KEY CHECK(slot=1), digest BLOB NOT NULL)""")
             conn.execute("UPDATE jobs SET status='review',note='Check Calibre before retrying' WHERE status='importing'")
@@ -252,31 +289,126 @@ class Shelf:
             with conn:
                 yield conn
 
-    def search(self, term):
-        if not isinstance(term, str) or not 2 <= len(term.strip()) <= 160:
+    @staticmethod
+    def term(value):
+        if not isinstance(value, str) or not 2 <= len(value.strip()) <= 160:
             raise Problem("Enter a title or author")
-        releases = self.services.search(term.strip())
-        now = time.time()
-        results = []
+        return value.strip()
+
+    def books(self, query):
+        term = self.term(query)
+        params = url.urlencode(dict(q=term, fields="title,author_name,first_publish_year", limit=30))
+        items = []
+        try:
+            body = read(client(), "https://openlibrary.org/search.json?" + params,
+                        headers={"User-Agent":"LocalShelf/1.0 (https://github.com/alexchomiak/localshelf)"},timeout=6)
+            for doc in json.loads(body)["docs"]:
+                title = str(doc.get("title") or "").strip()[:160]
+                author = str((doc.get("author_name") or [""])[0])[:100]
+                if title:
+                    items.append(dict(title=title, author=author, year=doc.get("first_publish_year"),
+                                      query=(title+" "+author).strip()[:160]))
+        except Exception:
+            pass
+        items.append(dict(title="Search exact words", author=term, query=term))
+        return {"items":items}
+
+    def options(self, args):
+        now = time.monotonic()
         with self.lock:
-            self.cache = {k:v for k,v in self.cache.items() if v[0] > now}
-            for row, link in releases:
-                size = int(row.get("size") or 0)
-                if not link or not 0 < size <= MAX or row.get("rejected"):
-                    continue
-                key = secrets.token_hex(12)
-                title = str(row["title"])[:240]
-                identity = str(row.get("infoHash") or row.get("guid") or link)
-                fingerprint = hashlib.sha256(identity.encode()).hexdigest()
-                self.cache[key] = (now+900, title, fingerprint, link)
-                results.append(dict(id=key, title=title, size=size, seeders=int(row.get("seeders") or 0)))
-                if len(results) >= 40:
-                    break
-            while len(self.cache) > 400:
-                self.cache.pop(next(iter(self.cache)))
-        return {"items": results}
+            self.streams = {k:v for k,v in self.streams.items() if v["expires"] > now}
+            cursor = args.get("cursor")
+            if cursor is None:
+                query = self.term(args.get("query"))
+                if len(self.streams) >= 12:
+                    raise Problem("Too many active searches. Try again shortly.")
+                sources = {"Prowlarr":lambda: (self.services.search(query),)}
+                if hasattr(self.services,"pages"):
+                    sources = {"Prowlarr #"+str(i):lambda i=i:self.services.pages(query,i)
+                               for i in self.services.indexers}
+                if getattr(self.services, "zlib", None):
+                    sources = {"Z-Library":lambda: self.services.zlib.pages(query), **sources}
+                cursor = secrets.token_hex(16)
+                state = dict(expires=now+90, pending=set(sources), failed=[], items=[], seen=set())
+                self.streams[cursor] = state
+                for name, pages in sources.items():
+                    threading.Thread(target=self.produce, args=(state,name,pages),daemon=True).start()
+            elif not isinstance(cursor,str) or cursor not in self.streams:
+                raise Problem("Search expired. Search again.")
+            state = self.streams[cursor]
+            state["expires"] = now+90
+        with self.ready:
+            self.ready.wait_for(lambda: state["items"] or not state["pending"],timeout=1.5)
+            batch = state["items"][:60]
+            del state["items"][:60]
+            more = bool(state["pending"] or state["items"])
+            if not more:
+                self.streams.pop(cursor,None)
+            return dict(cursor=cursor,more=more,items=batch,failed=list(state["failed"]),
+                        pending=sorted(state["pending"]))
+
+    def produce(self, state, name, pages):
+        try:
+            with self.search_slots:
+                if time.monotonic() > state["expires"]:
+                    return
+                self.collect(state, name, pages)
+        except Exception:
+            with self.ready:
+                state["failed"].append(name)
+        finally:
+            with self.ready:
+                state["pending"].discard(name)
+                self.ready.notify_all()
+
+    def collect(self, state, name, pages):
+        for rows in pages():
+            for row, link in rows:
+                with self.ready:
+                    if time.monotonic() > state["expires"]:
+                        return
+                    if len(state["seen"]) >= 3000:
+                        raise ValueError("Result limit")
+                    item = self.selection(name, row, link, state["seen"])
+                    if item:
+                        state["items"].append(item)
+                        self.ready.notify_all()
+
+    def selection(self, name, row, link, seen):
+        direct = name == "Z-Library"
+        try:
+            size = int(row.get("size") or 0)
+            seeds = int(row.get("seeders") or 0)
+        except (TypeError,ValueError):
+            return
+        if not link or not (0 if direct else 1) <= size <= MAX or row.get("rejected"):
+            return
+        title = str(row.get("title") or "").strip()[:240]
+        filename = str(row.get("filename") or row.get("fileName") or "").strip()[:240]
+        identity = str(row.get("infoHash") or row.get("guid") or link)
+        fp = hashlib.sha256(identity.encode()).hexdigest()
+        if not title or fp in seen:
+            return
+        seen.add(fp)
+        key = secrets.token_hex(12)
+        self.cache[key] = (time.time()+900,title,fp,link)
+        if len(self.cache)>12000:
+            self.cache = {k:v for k,v in list(self.cache.items())[-10000:] if v[0]>time.time()}
+        return dict(id=key,title=title,filename=filename,source=name.split(" #")[0],size=size,seeders=seeds,
+                    author=str(row.get("author") or "")[:100],format=str(row.get("format") or "")[:12],
+                    indexer=str(row.get("indexer") or "")[:80])
+
+    def search(self, term):
+        # Keep the synchronous response for older clients.
+        rows = self.services.search(self.term(term))
+        with self.lock:
+            seen = set()
+            return {"items":[item for row,link in rows
+                             if (item:=self.selection("Prowlarr",row,link,seen))][:40]}
 
     def request(self, key):
+        if not isinstance(key,str):
+            raise Problem("Select a release")
         with self.lock:
             selection = self.cache.get(key)
             if not selection or selection[0] < time.time():
@@ -287,6 +419,12 @@ class Shelf:
                 old = db.execute("SELECT id,status FROM jobs WHERE fingerprint=?", (fp,)).fetchone()
                 if old:
                     return dict(old)
+                if isinstance(link,tuple):
+                    db.execute("INSERT INTO direct_books VALUES(?,?,?,?)",
+                               (uid,*link,self.services.zlib.base))
+                    db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?)",
+                               (uid,fp,title,"queued",int(time.time()),0,""))
+                    return {"id":uid,"status":"queued"}
                 db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?)",
                            (uid,fp,title,"submitting",int(time.time()),0,""))
         try:
@@ -301,10 +439,15 @@ class Shelf:
         with self.connect() as db:
             db.execute("UPDATE jobs SET status=?,progress=?,note=? WHERE id=?", (status,progress,note,uid))
 
-    def jobs(self):
+    def jobs(self, ids=None):
+        if ids is not None and (not isinstance(ids,list) or not 1 <= len(ids) <= 50
+                                or not all(isinstance(i,str) for i in ids)):
+            raise Problem("Invalid job IDs")
+        where = (" WHERE id IN (" + ",".join("?" for i in ids) + ")") if ids else ""
         with self.connect() as db:
             return {"items":[dict(j) for j in db.execute(
-                "SELECT id,title,status,progress,note FROM jobs ORDER BY rowid DESC LIMIT 50")]}
+                "SELECT id,title,status,progress,note,EXISTS(SELECT 1 FROM direct_books d WHERE d.id=jobs.id) AS direct FROM jobs"
+                +where+" ORDER BY rowid DESC LIMIT 50",ids or [])]}
 
     def manage_key(self, action):
         if action not in ("generate", "revoke"):
@@ -347,7 +490,7 @@ class Shelf:
             total = db.execute("SELECT count(*) FROM jobs"+where,params).fetchone()[0]
             page = min(page,max(1,(total+limit-1)//limit))
             items = [dict(row) for row in db.execute(
-                "SELECT id,title,status,created,progress,note FROM jobs"+where+
+                "SELECT id,title,status,created,progress,note,EXISTS(SELECT 1 FROM direct_books d WHERE d.id=jobs.id) AS direct FROM jobs"+where+
                 " ORDER BY rowid DESC LIMIT ? OFFSET ?",[*params,limit,(page-1)*limit])]
         return dict(items=items,counts=counts,total=total,page=page,
                     kindle_enabled=kindle_enabled,checks=self.checks.copy(),worker=self.worker_status)
@@ -374,9 +517,31 @@ class Shelf:
                 raise Problem("Only requests awaiting review can be rechecked.")
         return {"status":"queued"}
 
+    def direct_import(self, job):
+        uid = job["id"]
+        try:
+            provider = self.services.zlib
+            if not provider or provider.base != job["origin"] or job["ext"] not in ("epub","pdf"):
+                raise Problem("Check the configured Z-Library URL")
+            self.update(uid,"downloading",0)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)/("book."+job["ext"])
+                provider.download(job["book"], path, MAX)
+                validate(path)
+                self.update(uid,"importing",100)
+                self.update(uid,self.services.add(path),100)
+        except Exception as exc:
+            self.update(uid,"review",0,str(exc) if isinstance(exc,Problem)
+                        else "Check Z-Library access, file and Calibre")
+
     def poll(self):
         with self.connect() as db:
-            pending = db.execute("SELECT * FROM jobs WHERE status IN ('queued','downloading','submitting')").fetchall()
+            direct = db.execute("SELECT d.* FROM direct_books d JOIN jobs j ON j.id=d.id "
+                                "WHERE j.status IN ('queued','downloading')").fetchall()
+            pending = db.execute("SELECT * FROM jobs WHERE status IN ('queued','downloading','submitting') "
+                                 "AND id NOT IN (SELECT id FROM direct_books)").fetchall()
+        for job in direct:
+            self.direct_import(job)
         if not pending:
             return
         rows = self.services.transfers()
@@ -472,11 +637,16 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == PREFIX+"recheck":
                 answer = shelf.recheck(args.get("id"))
             elif self.path == PREFIX+"search":
-                answer = shelf.search(args.get("query"))
+                if args.get("mode") == "books":
+                    answer = shelf.books(args.get("query"))
+                elif args.get("mode") == "options":
+                    answer = shelf.options(args)
+                else:
+                    answer = shelf.search(args.get("query"))
             elif self.path == PREFIX+"request":
                 answer = shelf.request(args.get("id"))
             elif self.path == PREFIX+"requests":
-                answer = shelf.jobs()
+                answer = shelf.jobs(args.get("ids"))
             else:
                 return self.reply({"error":"Unknown action"},404)
         except Problem as exc:

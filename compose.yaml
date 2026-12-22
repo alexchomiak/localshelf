@@ -8,6 +8,7 @@ services:
       - "${BIND_IP:-127.0.0.1}:${PORT:-8443}:8443"
     environment:
       PROWLARR_URL: ${PROWLARR_URL}
+      ZLIBRARY_URL: ${ZLIBRARY_URL:-}
       QBIT_URL: ${QBIT_URL}
       CALIBRE_URL: ${CALIBRE_URL}
       CALIBRE_LIBRARY_ID: ${CALIBRE_LIBRARY_ID}

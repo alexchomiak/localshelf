@@ -1,14 +1,20 @@
 # Local Shelf
 
-Request one ebook at a time from KOReader or the web dashboard. The standalone connector uses Prowlarr, qBittorrent and Calibre. No Readarr, author monitoring or RSS scans are required. Search covers releases returned by your configured indexers. This is a single-household pilot, not a public multi-user service.
+Request one ebook at a time from KOReader or the web dashboard. The standalone connector uses Prowlarr, qBittorrent and Calibre. No Readarr, author monitoring or RSS scans are required. Search includes configured Prowlarr indexers and an optional Z-Library connector. This is a single-household pilot, not a public multi-user service.
 
 ## How it works
 
-1. Tap **Discover** in the Local Shelf header. Enter the connector hostname on first use and your Kindle API key for this session. **Search releases** sends your title or author query to Prowlarr's Books/EBook category (7020) on the specified indexers. The bridge offers up to 40 eligible torrent results with title, size and seed count. Search results expire after 15 minutes or a connector restart. Use only sources and books you have permission to download.
-2. Check the release and confirm **Request**. The server sends it to a dedicated qBittorrent category with a unique tag. The server accepts a magnet or a direct HTTPS torrent response hosted at the configured Prowlarr base URL. External torrent links, redirect chains, NZBs and releases without a usable size are excluded or rejected. Not every indexer will work.
+1. Tap **Discover → Search books** in Local Shelf. Enter the hostname on first use and a Kindle API key for this session. The backend sends the search to [Open Library](https://openlibrary.org/dev/docs/api/search) for up to 30 title and author matches. Select a book or use **Search exact words** to skip title matching. This fallback also appears if metadata lookup fails. Web Discover goes straight to release options.
+2. The backend concurrently queries enabled sources for the selected title and author. Each Prowlarr indexer gets its own Books/EBook (7020) query. Options appear in arrival order with source, filename when available, release title otherwise, format or seeds and size when known. Pick a file and confirm **Request**. Only use sources and books you have permission to download. Prowlarr magnets and same-origin HTTPS torrent responses go to the dedicated qBittorrent category with a unique tag. Z-Library downloads go directly to a temporary file for validation and Calibre import. No torrent is created for them.
 3. A single worker polls qBittorrent every 30 seconds while requests are pending. It accepts one completed EPUB or PDF up to 256 MiB, checks the file, and stages a temporary copy. It leaves qBittorrent's original in place for seeding and never asks qBittorrent to delete it. Multi-book packs and ambiguous files require manual review. The book size filter uses the indexer's estimate and does not enforce actual download traffic. Use a dedicated share with a quota.
 4. The bridge runs `calibredb add` against your authenticated HTTPS Content Server. The server manages its own library. No Calibre filesystem mount, watched folder, direct database edit or .calnotes mapping is involved. Calibre checks title/author duplicates on import. The bridge suppresses repeated requests for the same release. Different releases of the same book can still download.
-5. Open **Discover → My requests** to see refreshed status. Select an imported or duplicate row to refresh **All**, then tap the book to download and open it. The connector continues while the Kindle sleeps. It doesn't push a file to a sleeping Kindle or automatically open a queued release. **Downloaded** works offline.
+5. Local Shelf watches requests made in this Kindle session every 12 seconds while open. After an import or duplicate it automatically refreshes **All** using your separate Calibre login. Tap the book to download and open it. Closing the shelf pauses polling. Reopening in the same session resumes it. After a restart use **Discover → My requests** and tap an imported row to refresh. Queued jobs continue on Unraid while the Kindle sleeps.
+
+### Optional Z-Library source
+
+Set `ZLIBRARY_URL` to an HTTPS base URL you trust and recreate the container. Leave it blank to disable the source. Anonymous mode parses HTML book cards that identify the format. For authenticated API search, provide both `secrets/zlibrary_email` and `secrets/zlibrary_password` locally. This adaptation of [ShelfBridge's Z-Library connector](https://github.com/selmant/shelfbridge/blob/main/internal/sources/zlib/search.go) uses a single configured origin and verified TLS. See [MIT notice](server/SHELFBRIDGE-LICENSE). It does not switch mirrors, forward credentials across hosts or bypass login challenges. Cross-origin download redirects, unsupported markup and missing formats may prevent imports. Direct downloads require one valid EPUB or PDF up to 256 MiB. The source may impose additional limits.
+
+The clients use cursor-based long polling. Batches contain up to 60 items, waiting up to 1.5 seconds when empty. An idle cursor expires after 90 seconds. A selection is valid for up to 15 minutes, subject to cache eviction or restart. Results are deduplicated by release fingerprint and limited to 3,000 eligible options per search, up to 30 pages of 100 per indexer and 100 Z-Library pages. A provider can return fewer or ignore pagination. The web dashboard and Kindle can still show successful sources if another fails.
 
 ## Unraid setup
 
@@ -39,7 +45,7 @@ Sign in with the administrator token from `secrets/discover_token`. Anyone with 
 
 - **Overview** refreshes every 15 seconds. Counts reflect connector requests only. Calibre remains the source for browsing the full library.
 - **Discover** searches eligible releases. Sending a request requires confirmation.
-- **Requests** filters by title and status. Before using **Recheck transfer**, inspect the tagged torrent and check whether the book already reached Calibre. Rechecking can retry an import from the existing transfer. It never submits another torrent.
+- **Requests** filters by title and status. Before using **Recheck transfer**, inspect the tagged torrent and check whether the book already reached Calibre. Rechecking a torrent retries import from the existing transfer. **Retry download** for a direct job fetches the book again and may consume a download allowance.
 - **Connections** checks enabled Prowlarr indexers, the qBittorrent category and Calibre library read access on demand. A successful check does not certify write permissions or download availability. Results reset on restart.
 
 ### Kindle API key
@@ -77,7 +83,10 @@ All API routes accept JSON POST, require `Authorization: Bearer <discover_token>
 | `/discover/api/dashboard` | `{"page":1,"limit":12,"group":"all","query":""}` | Filtered requests, global counts, worker state and check results |
 | `/discover/api/check` | `{"service":"calibre"}` | Check result for calibre, qbit or prowlarr |
 | `/discover/api/recheck` | `{"id":"job-id"}` | Queued status for a job awaiting review |
-| `/discover/api/search` | `{"query":"author or title"}` | `items` with opaque ID, title, bytes and seeders |
+| `/discover/api/search` | `{"mode":"books","query":"author or title"}` | Title matches with a query per option |
+| `/discover/api/search` | `{"mode":"options","query":"selected title and author"}` | First batch of options, source labels, selection IDs, pending and failed sources |
+| `/discover/api/search` | `{"mode":"options","cursor":"previous-cursor"}` | Continue while `more` is true. Append returned items once. |
+| `/discover/api/search` | `{"query":"author or title"}` | Legacy synchronous Prowlarr search, up to 40 items |
 | `/discover/api/request` | `{"id":"selection-id"}` | Job ID and status |
 | `/discover/api/requests` | `{}` | Latest jobs, progress and review notes |
 

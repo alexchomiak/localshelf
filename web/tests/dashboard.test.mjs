@@ -81,6 +81,24 @@ test("dashboard with isolated sample requests", async (t) => {
         },
       });
     }
+    if (path === "api/search" && body.mode === "options" && !body.cursor) {
+      return route.fulfill({
+        json: {
+          items: [
+            {
+              id: "direct",
+              title: "Sample",
+              filename: "Sample.epub",
+              source: "Z-Library",
+              format: "epub",
+              size: 0,
+            },
+          ],
+          more: true,
+          cursor: "next",
+        },
+      });
+    }
     if (path === "api/search")
       return route.fulfill({
         json: {
@@ -127,6 +145,13 @@ test("dashboard with isolated sample requests", async (t) => {
   await click("Discover books");
   await page.getByLabel("Search releases").fill("Emma");
   await click("Search");
+  await click(/Sample.epub/);
+  await page.getByText(/Download directly and import/).waitFor();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Close", exact: true })
+    .last()
+    .click();
   await click(/Emma/);
   assert.deepEqual(writes, [["api/recheck", "2"]]);
   await click("Request book");

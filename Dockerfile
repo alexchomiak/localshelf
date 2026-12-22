@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 ENV HOME=/state PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 QT_QPA_PLATFORM=offscreen
 WORKDIR /app
 COPY server/*.py ./server/
+COPY server/SHELFBRIDGE-LICENSE ./server/
 COPY --from=dashboard /ui/dist ./server/static/
 USER 10001:10001
 EXPOSE 8443

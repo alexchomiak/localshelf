@@ -1,14 +1,24 @@
 local t=package.loaded
 local dialog,route,opened
 local ui={}
+local scheduled={}
+function ui:scheduleIn(_,fn) scheduled[#scheduled+1]=fn end
 function ui:show(d)dialog=d end
 function ui:close()end
 function ui:nextTick(fn)fn()end
-function ui:new(d)d.getInputText=function()return d.test end d.onShowKeyboard=function()end return d end
+function ui:new(d)d.switchItemTable=function(self,title,rows)self.title=title self.item_table=rows end d.getInputText=function()return d.test end d.onShowKeyboard=function()end return d end
 for _,name in ipairs({"ui/uimanager","ui/widget/infomessage","ui/widget/inputdialog","ui/widget/menu","ui/widget/confirmbox"})do t[name]=ui end
 t.device={screen={getWidth=function()return 600 end}}
-t.rapidjson={encode=function(a)route=a.query and "search" or a.id and "request" or "requests" return "{}" end,
-    decode=function()return route=="request" and {status="queued"} or {items={{id="x",title="Test",size=1048576,seeders=3,status="imported",note=""}}}end}
+t.rapidjson={encode=function(a)
+    route=a.cursor and "second" or a.mode or a.id and "request" or "requests"
+    return "{}" end,
+    decode=function()
+        if route=="books" then return {items={{title="Test",author="Author",query="Test Author"}}} end
+        if route=="options" then return {cursor="next",more=true,items={{source="Prowlarr",title="Test",size=1048576,seeders=3,id="a"}}} end
+        if route=="second" then return {items={{source="Z-Library",title="Test",filename="Test.epub",format="epub",size=0,id="b"}}} end
+        if route=="request" then return {id="x",status="queued"} end
+        return {items={{id="x",title="Test",status="imported",note=""}}}
+    end}
 io.popen=function(cmd)
     assert(cmd:find("https://shelf.test/discover/api/",1,true) and not cmd:find("fakefake",1,true))
     return {write=function()end,close=function()end}
@@ -18,7 +28,7 @@ local saved
 G_reader_settings={readSetting=function() return saved end,saveSetting=function(_,_,s) saved=s end}
 t.shelfconfig={discover="discover.example.org"}
 local D=require("shelfdiscover")
-local view={account={work=function(_,_,task,cb)cb(task("/tmp/mock"))end,refresh=function()opened=true end}}
+local view={account={busy=function()return false end,work=function(_,_,task,cb)cb(task("/tmp/mock"))end,refresh=function()opened=true end}}
 D.open(view)
 dialog.test="http://shelf.test/foo"
 dialog.buttons[1][2].callback()
@@ -34,9 +44,17 @@ dialog.item_table[1].callback()
 dialog.test="Sample"
 dialog.buttons[1][2].callback()
 dialog.item_table[1].callback()
-assert(route=="search" and dialog.ok_text=="Request")
+assert(route=="options" and dialog.item_table[1].text:find("Prowlarr"))
+table.remove(scheduled,1)()
+assert(#dialog.item_table==2 and dialog.item_table[2].text:find("Test.epub"))
+dialog.item_table[2].callback()
+assert(dialog.ok_text=="Request" and dialog.text:find("Z%-Library"))
 dialog.ok_callback()
 assert(route=="request" and dialog.text:find("queued"))
+assert(not opened)
+table.remove(scheduled,1)()
+assert(opened)
+opened=false
 D.open(view)
 dialog.item_table[2].callback()
 dialog.item_table[1].callback()

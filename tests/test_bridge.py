@@ -155,6 +155,85 @@ class Tests(unittest.TestCase):
             self.assertFalse(self.s.check("qbit")["ok"])
         self.assertNotIn("private details", str(self.s.dashboard({})))
 
+    def test_two_stage_search(self):
+        with patch.object(b,"read",return_value=b'{"docs":[{"title":"Orchard","author_name":["Writer"]}]}'):
+            self.assertEqual(self.s.books("Orchard")["items"][0]["query"], "Orchard Writer")
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        class Source:
+            base = "https://fixture.example"
+            def pages(self, term):
+                gate.wait(5)
+                yield [({"title":"Test", "filename":"A.epub","size":0, "format":"epub",
+                         "guid":"direct-1"}, ("456","epub"))]
+            def download(self, ident, path, limit):
+                assert ident=="456"
+                epub(path)
+        self.api.zlib=Source()
+        first=self.s.options({"query":"Orchard"})
+        self.assertTrue(first["more"])
+        self.assertEqual(first["items"][0]["source"],"Prowlarr")
+        gate.set()
+        items=[]
+        while first["more"]:
+            first=self.s.options({"cursor":first["cursor"]})
+            items.extend(first["items"])
+        self.assertEqual(items[0]["source"],"Z-Library")
+        self.assertEqual(items[0]["filename"],"A.epub")
+        key=items[0]["id"]
+        self.assertFalse(self.api.tags)
+        self.assertEqual(self.s.request(key),self.s.request(key))
+        self.s=b.Shelf(self.api,self.path,self.path)
+        self.s.poll()
+        self.assertEqual(self.api.imports,1)
+        self.assertEqual(self.s.jobs()["items"][0]["status"], "imported")
+        self.assertEqual(self.s.jobs(["unknown"])["items"], [])
+        self.assertEqual(self.s.dashboard({})["items"][0]["direct"], 1)
+        self.assertFalse(self.api.tags)
+
+    def test_stream_over_40_and_failure(self):
+        class Failed:
+            def pages(self,query):
+                raise ValueError("private")
+        self.api.zlib=Failed()
+        self.api.search=lambda q: [({"title":"Book","size":3,"guid":str(i)},"magnet:test") for i in range(150)]
+        result=self.s.options({"query":"books"})
+        items=result["items"]
+        while result["more"]:
+            result=self.s.options({"cursor":result["cursor"]})
+            items.extend(result["items"])
+        self.assertEqual(result["failed"],["Z-Library"])
+        self.assertEqual(len(items),150)
+
+    def test_paged_indexer(self):
+        services = b.Services.__new__(b.Services)
+        services.prowlarr = "https://indexer.example"
+        services.api_key = "fixture"
+        page = [{"guid":str(i),"title":"Title"} for i in range(100)]
+        with patch.object(b,"read", side_effect=[json.dumps(page),json.dumps([{"guid":"101"}])]) as mock:
+            self.assertEqual([len(rows) for rows in services.pages("Sample",7)], [100,1])
+            self.assertIn("offset=100",mock.call_args.args[1])
+            self.assertIn("indexerIds=7",mock.call_args.args[1])
+
+    def test_provider_api(self):
+        records = iter([b'{"response":{"user_id":1}}',b'{"books":[{"id":1,"title":"Test","extension":"pdf","filesize":10}]}'])
+        provider=b.ZLibrary("https://fixture.example",b.client,lambda *args:next(records),("user","fixture"))
+        self.assertEqual(list(provider.pages("Test"))[0][0][1],("1","pdf"))
+
+    def test_provider(self):
+        fixture=b'<z-bookcard id="11" extension="epub"><h3>My Title</h3></z-bookcard>'
+        provider=b.ZLibrary("https://fixture.example",b.client,lambda *a: fixture)
+        pages=list(provider.pages("Sample"))
+        self.assertEqual(len(pages),1)
+        self.assertEqual(pages[0][0][0]["title"],"My Title")
+        self.assertEqual(pages[0][0][1],("11","epub"))
+        with patch.object(provider,"session") as session:
+            session.return_value.open.side_effect=urllib.error.HTTPError(
+                "https://fixture.example",302,"redirect",{"Location":"https://other.example/file"},None)
+            with self.assertRaises(ValueError):
+                provider.download("11", self.path/"blocked", 100)
+            self.assertEqual(session.return_value.open.call_count,1)
+
     def test_flow(self):
         self.assertFalse(self.api.tags)
         result = self.s.request(self.id)
