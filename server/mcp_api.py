@@ -129,8 +129,10 @@ def tool(name, description, properties, required=(), *, write=False, one_of=Fals
 
 
 TOOLS = [
-    tool("search_library", "Search EPUBs in your existing Calibre library by title or author. Up to 30 matches.",
-         {"query": QUERY}, ["query"]),
+    tool("search_library", "Check which EPUBs the user already owns in Calibre. Omit query to browse the whole "
+         "library or supply a title or author. Returns 30 per page in Calibre ID order. While more is true, "
+         "pass the returned cursor and keep the same query if supplied. Does not indicate Kindle download status.",
+         {"query": QUERY, "cursor": {"type": "string", "pattern": "^[1-9][0-9]{0,17}$"}}),
     tool("search_books", "Discover titles and authors using Open Library. Metadata does not imply EPUB availability. Use a result's query "
          "or your original search words with list_book_options.", {"query": QUERY}, ["query"]),
     tool("list_book_options", "List EPUB options only. Never offer PDFs or other formats. Start with query. "
@@ -148,7 +150,8 @@ TOOLS = [
 
 def call(shelf, name, args):
     if name == "search_library":
-        return shelf.services.library_search(shelf.term(args["query"]))
+        term = shelf.term(args["query"]) if "query" in args else None
+        return shelf.services.library_search(term, args.get("cursor"))
     if name == "search_books":
         result = shelf.books(args["query"])
         return {"items": result["items"][:-1], "original_query": args["query"]}

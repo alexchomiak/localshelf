@@ -372,20 +372,30 @@ class Services:
         return subprocess.run(cmd, input=self.cal_pass + "\n", text=True, capture_output=True,
                               timeout=180, env={**env, "LANG": "C.UTF-8", "CALIBRE_OVERRIDE_LANG": "en"})
 
-    def library_search(self, term):
-        # Quote each word as a literal Calibre search term, never a user-supplied field expression.
-        words = re.findall(r"[^\W_]+", term, re.UNICODE)
-        if not words:
-            raise Problem("Enter a title or author.")
-        query = 'formats:"=EPUB" and ' + " and ".join(f'(title:"{word}" or authors:"{word}")' for word in words)
+    def library_search(self, term=None, cursor=None):
+        filters = ['formats:"=EPUB"']
+        if term is not None:
+            # Keep user input out of Calibre's search syntax.
+            words = re.findall(r"[^\W_]+", term, re.UNICODE)
+            if not words:
+                raise Problem("Enter a title or author.")
+            filters.extend(f'(title:"{word}" or authors:"{word}")' for word in words)
+        if cursor is not None:
+            if not re.fullmatch(r"[1-9][0-9]{0,17}", cursor):
+                raise Problem("Invalid library cursor.")
+            filters.append(f"id:>{cursor}")
         try:
             result = self.calibre_call("list", ["--for-machine", "--fields", "title,authors",
-                                                "--limit", "30", "--search", query])
+                                                "--sort-by", "id", "--ascending", "--limit", "31",
+                                                "--search", " and ".join(filters)])
             if result.returncode:
                 raise ValueError()
             rows = json.loads(result.stdout)
-            return {"items": [{"id": row["id"], "title": row["title"], "authors": row["authors"]}
-                              for row in rows[:30]]}
+            page = {"items": [{"id": row["id"], "title": row["title"], "authors": row["authors"]}
+                              for row in rows[:30]], "more": len(rows) > 30}
+            if page["more"]:
+                page["cursor"] = str(rows[29]["id"])
+            return page
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
             raise Problem("Calibre search failed. Check the library connection.") from None
 

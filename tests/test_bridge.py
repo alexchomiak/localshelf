@@ -69,6 +69,16 @@ class Tests(unittest.TestCase):
         self.s = b.Shelf(self.api,self.path,self.path)
         self.id = self.s.search("Orchard")["items"][0]["id"]
 
+    def test_library_pages(self):
+        services = b.Services.__new__(b.Services)
+        rows = [{"id":2*i, "title":str(i), "authors":"Writer", "path":"private"} for i in range(1,32)]
+        with patch.object(services, "calibre_call", return_value=subprocess.CompletedProcess([],0,json.dumps(rows))):
+            page = services.library_search()
+            self.assertEqual(len(page["items"]),30)
+            self.assertTrue(page["more"])
+            self.assertEqual(page["cursor"],"60")
+            self.assertNotIn("path",page["items"][0])
+
     def test_mcp_tools(self):
         def rpc(method, params=None):
             return b.mcp_api.rpc(dict(jsonrpc="2.0",id=1,method=method,params=params or {}),self.s,b.Problem)
@@ -78,6 +88,12 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(tools),5)
         self.assertEqual([t["name"] for t in tools if not t["annotations"]["readOnlyHint"]],["request_book"])
         self.assertEqual(rpc("unsupported")["error"]["code"],-32601)
+        self.assertEqual(call("search_library",cursor="1 or formats:PDF")["error"]["code"],-32602)
+        with patch.object(self.api, "library_search", create=True, return_value={"items": [], "more": False}) as lookup:
+            self.assertFalse(call("search_library")["result"]["isError"])
+            lookup.assert_called_once_with(None, None)
+            call("search_library",query="Writer",cursor="42")
+            lookup.assert_called_with("Writer", "42")
         self.assertEqual(call("delete")["error"]["code"],-32602)
         self.assertEqual(call("list_book_options",query="Test",cursor="a"*32)["error"]["code"],-32602)
         self.assertEqual(call("request_book",option_id="https://example.org/file")["error"]["code"],-32602)
@@ -1046,6 +1062,13 @@ class Tests(unittest.TestCase):
             self.assertEqual(services.add(path),"duplicate")
             self.assertEqual(services.library_search("Orchard Writer")["items"][0]["title"],"Test Orchard")
             self.assertFalse(services.library_search("NoMatch")["items"])
+            first = services.library_search()
+            self.assertEqual(len(first["items"]), 1)
+            self.assertFalse(first["more"])
+            cursor = str(first["items"][0]["id"])
+            self.assertEqual(services.library_search(cursor=cursor), {"items":[], "more":False})
+            self.assertEqual(services.calibre_call("add", ["--empty", "--title", "No EPUB"]).returncode, 0)
+            self.assertEqual(services.library_search(), first)
         self.assertEqual(len(list(library.rglob("*.epub"))),1)
 
 
