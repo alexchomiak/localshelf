@@ -93,7 +93,7 @@ def private_http(parts):
 
 def endpoint(name):
     value = os.environ[name].rstrip("/")
-    allow_local = name in ("QBIT_URL", "PROWLARR_URL")
+    allow_local = name in ("QBIT_URL", "PROWLARR_URL", "CALIBRE_URL")
     try:
         parts = url.urlsplit(value)
         if (value.startswith(("http://", "https://")) and parts.hostname
@@ -714,15 +714,6 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):
         pass
 
-    def parse_request(self):
-        if not super().parse_request():
-            return False
-        # A deployment check only. Docker network isolation restricts who can reach this port.
-        if getattr(self.server, "proxy_only", False) and self.headers.get_all("X-Forwarded-Proto") != ["https"]:
-            self.send_error(403, "Expected an HTTPS reverse proxy")
-            return False
-        return True
-
     def do_GET(self):
         path = url.urlsplit(self.path).path
         if path in ("/discover", "/discover/"):
@@ -819,7 +810,6 @@ def listener(host="0.0.0.0", port=None, secret_dir=Path("/run/secrets")):
     if port is None:
         port = 8443 if ctx else 8080
     server = ThreadingHTTPServer((host, port), Handler)
-    server.proxy_only = ctx is None
     if ctx:
         server.socket = ctx.wrap_socket(server.socket, server_side=True)
     return server

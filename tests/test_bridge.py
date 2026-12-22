@@ -78,7 +78,6 @@ class Tests(unittest.TestCase):
             with self.assertRaises(b.Problem):
                 b.endpoint("QBIT_URL")
             server=b.listener("127.0.0.1", 0, self.path)
-        self.assertTrue(server.proxy_only)
         with patch.dict(os.environ,{"ADMIN_PASSWORD":"fixture-password"}):
             server.auth=b.DashboardAuth()
         server.shelf=self.s
@@ -86,19 +85,18 @@ class Tests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         base="http://127.0.0.1:%d/discover/"%server.server_port
-        headers={"X-Forwarded-Proto":"https","Content-Type":"application/json"}
-        for proto in ("", "http", "http, https"):
+        headers={"Content-Type":"application/json"}
+        for proto in ("", "http", "http, https", "https"):
             req=urllib.request.Request(base,headers={"X-Forwarded-Proto":proto} if proto else {})
-            with self.assertRaises(urllib.error.HTTPError) as error:
-                urllib.request.urlopen(req,timeout=5)
-            self.assertEqual(error.exception.code,403)
-        with urllib.request.urlopen(urllib.request.Request(base,headers=headers),timeout=5) as res:
-            self.assertIn(b"<title>Local Shelf</title>",res.read())
+            with urllib.request.urlopen(req,timeout=5) as res:
+                self.assertIn(b"<title>Local Shelf</title>",res.read())
         req=urllib.request.Request(base+"api/requests",data=b"{}",headers=headers)
         with self.assertRaises(urllib.error.HTTPError) as error:
             urllib.request.urlopen(req,timeout=5)
         self.assertEqual(error.exception.code,401)
-        req.add_header("Authorization","Bearer "+server.auth.login("fixture-password"))
+        login=urllib.request.Request(base+"api/login",data=b'{"password":"fixture-password"}',headers=headers)
+        with urllib.request.urlopen(login,timeout=5) as res:
+            req.add_header("Authorization","Bearer "+json.load(res)["token"])
         with urllib.request.urlopen(req,timeout=5) as res:
             self.assertEqual(json.load(res)["items"],[])
 
@@ -113,7 +111,6 @@ class Tests(unittest.TestCase):
         cert = self.path/"tls.crt"
         with patch.dict(os.environ, {}, clear=True):
             server=b.listener("127.0.0.1", 0, self.path)
-        self.assertFalse(server.proxy_only)
         with patch.dict(os.environ,{"ADMIN_PASSWORD":"fixture-password"}):
             server.auth=b.DashboardAuth()
         server.shelf=self.s
@@ -383,7 +380,7 @@ class Tests(unittest.TestCase):
             b.book_file("/data/books/folder/link.pdf",root,self.path)
 
     def test_http_only_for_local_download_services(self):
-        for name in ("PROWLARR_URL","QBIT_URL"):
+        for name in ("PROWLARR_URL","QBIT_URL","CALIBRE_URL"):
             for value in ("http://192.168.0.37:9696", "http://10.1.2.3:8080/qbit",
                           "http://172.31.0.1", "http://[fd00::1]:8090", "http://127.0.0.1"):
                 with patch.dict(os.environ,{name:value}):
@@ -394,9 +391,8 @@ class Tests(unittest.TestCase):
                           "http://192.168.0.37?token=x", "http://192.168.0.37.example.org"):
                 with patch.dict(os.environ,{name:value}), self.assertRaises(b.Problem):
                     b.endpoint(name)
-        for name in ("CALIBRE_URL","ZLIBRARY_URL"):
-            with patch.dict(os.environ,{name:"http://192.168.0.37"}), self.assertRaises(b.Problem):
-                b.endpoint(name)
+        with patch.dict(os.environ,{"ZLIBRARY_URL":"http://192.168.0.37"}), self.assertRaises(b.Problem):
+            b.endpoint("ZLIBRARY_URL")
         origin="http://192.168.0.37:9696"
         with self.assertRaises(b.Problem):
             b.read(None,origin+"/api/v1/indexer")
@@ -468,7 +464,7 @@ class Tests(unittest.TestCase):
 
     def test_environment_credentials(self):
         env = dict(PROWLARR_URL="https://prowlarr.test", QBIT_URL="https://qbit.test",
-                   CALIBRE_URL="https://books.test", CALIBRE_LIBRARY_ID="books",
+                   CALIBRE_URL="http://192.168.0.37:8080", CALIBRE_LIBRARY_ID="books",
                    QBIT_DOWNLOAD_ROOT="/books", PROWLARR_API_KEY="fixture-prowlarr",
                    QBIT_API_KEY="fixture-qbit", CALIBRE_USERNAME="fixture-user",
                    CALIBRE_PASSWORD="fixture-pass")
@@ -487,6 +483,7 @@ class Tests(unittest.TestCase):
                     self.assertEqual(call.args[3]["Authorization"],"Bearer fixture-qbit")
             with patch.object(b.subprocess,"run") as proc:
                 services.calibre_call("list",[])
+                self.assertIn("http://192.168.0.37:8080/#books",proc.call_args.args[0])
                 self.assertFalse(set(proc.call_args.kwargs["env"]) & set(b.CREDENTIALS.values()))
             os.environ.update(QBIT_USERNAME="user",QBIT_PASSWORD="pass")
             with patch.object(b,"read",side_effect=OSError()) as mock:
