@@ -62,15 +62,69 @@ local function free()
     p:close()
     return assert(n)*1024
 end
+local function mimeOK(value)
+    return value and #value<=128 and value:match("^%s*application/epub%+zip%s*$")~=nil
+end
+
+-- KOReader bundles libarchive. Read each entry to EOF for CRC validation,
+-- without extracting paths to disk or loading entire chapters into RAM.
+local function checkZip(path,epub)
+    local ffi=require("ffi")
+    require("ffi/libarchive_h")
+    ffi.cdef[[int archive_read_support_format_zip_seekable(struct archive *);]]
+    local lib=ffi.loadlib("archive","13")
+    local archive=ffi.gc(lib.archive_read_new(),lib.archive_free)
+    local entry=ffi.gc(lib.archive_entry_new(),lib.archive_entry_free)
+    if archive==nil or entry==nil then error("validator",0) end
+    local function scan()
+        if lib.archive_read_support_format_zip_seekable(archive)~=0 then error("validator",0) end
+        if lib.archive_read_open_filename(archive,path,65536)~=0 then return false,"archive" end
+        local buf=ffi.new("char[65536]")
+        local total,count,mime,container=0,0,false,false
+        while true do
+            local status=lib.archive_read_next_header2(archive,entry)
+            if status==lib.ARCHIVE_EOF then break end
+            if status~=lib.ARCHIVE_OK then return false,"archive" end
+            count=count+1
+            if count>65536 then return false,"size" end
+            local name=lib.archive_entry_pathname(entry)
+            if name==nil then return false,"archive" end
+            name=ffi.string(name)
+            local value,bytes="",0
+            while true do
+                local n=tonumber(lib.archive_read_data(archive,buf,65536))
+                if n<0 then return false,"archive" end
+                if n==0 then break end
+                total,bytes=total+n,bytes+n
+                if total>805306368 then return false,"size" end
+                if epub and name=="mimetype" then
+                    if bytes>128 then return false,"epub" end
+                    value=value..ffi.string(buf,n)
+                end
+            end
+            if bytes~=tonumber(lib.archive_entry_size(entry)) then return false,"archive" end
+            if name=="mimetype" then mime=mimeOK(value) end
+            if name=="META-INF/container.xml" then container=bytes>0 end
+        end
+        if count==0 then return false,"archive" end
+        if epub and not (mime and container) then return false,"epub" end
+        return true
+    end
+    local ok,reason=scan()
+    lib.archive_entry_free(ffi.gc(entry,nil))
+    lib.archive_free(ffi.gc(archive,nil))
+    return ok,reason
+end
+
 local function valid(path,fmt)
     local f=assert(io.open(path,"rb"))
     local h=f:read(100) or ""
     f:close()
     if fmt=="epub" or fmt=="cbz" then
-        local p=assert(io.popen("unzip -t "..quote(path).." >/dev/null 2>&1 && echo ok"))
-        local ok=p:read("*l")
-        p:close()
-        return h:sub(1,2)=="PK" and ok=="ok" and (fmt=="cbz" or h:find("application/epub+zip",1,true))
+        if h:sub(1,4)~="PK\003\004" then return false,"notzip" end
+        local ran,ok,reason=pcall(checkZip,path,fmt=="epub")
+        if not ran then return false,"validator" end
+        return ok,reason
     elseif fmt=="pdf" then return h:sub(1,5)=="%PDF-"
     elseif fmt=="azw3" or fmt=="mobi" then return h:sub(61,68)=="BOOKMOBI"
     elseif fmt=="fb2" then return h:find("<%?xml") or h:find("<FictionBook")

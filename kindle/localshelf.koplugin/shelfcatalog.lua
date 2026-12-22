@@ -140,7 +140,8 @@ function M.acquire(b,fetch)
     local part=dst..".part"
     local ok,err=pcall(function()
         fetch(b.url,part,limit)
-        if not S.valid(part,b.format) then error("invalid",0) end
+        local valid,reason=S.valid(part,b.format)
+        if not valid then error(reason or "invalid",0) end
         assert(not lfs.attributes(dst))
         S.save(dst..".json",{title=b.title,author=b.author,format=b.format,uuid=b.uuid,stamp=b.stamp})
         if not os.rename(part,dst) then os.remove(dst..".json") error("space",0) end

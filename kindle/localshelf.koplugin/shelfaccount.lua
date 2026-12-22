@@ -14,6 +14,10 @@ local errors={
     feed="Expected a Calibre OPDS catalog. Check the server and library.",
     space="Not enough free space. The library keeps a 2 GiB reserve.",
     size="File exceeds the size limit.",invalid="Incomplete or invalid book. Nothing was opened.",
+    notzip="Calibre returned a response without a ZIP header. Check the selected format.",
+    archive="The downloaded archive could not be read completely. Try downloading again.",
+    epub="The downloaded EPUB is missing its type marker or container information.",
+    validator="The archive reader is unavailable. Check the KOReader installation.",
     exists="This file already exists. Reopen the library to refresh.",
 }
 local function info(s) UI:show(Info:new{text=s}) end
