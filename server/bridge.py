@@ -3,6 +3,7 @@ import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
+import ipaddress
 from http.cookiejar import CookieJar
 import json
 import os
@@ -75,13 +76,35 @@ def secret(name):
     return value
 
 
+LOCAL_RANGES = tuple(ipaddress.ip_network(net) for net in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "fc00::/7", "::1/128"
+))
+
+
+def private_http(parts):
+    if parts.scheme != "http" or not parts.hostname or "%" in parts.netloc:
+        return False
+    try:
+        address = ipaddress.ip_address(parts.hostname)
+    except ValueError:
+        return False
+    return any(address in network for network in LOCAL_RANGES)
+
+
 def endpoint(name):
     value = os.environ[name].rstrip("/")
-    parts = url.urlsplit(value)
-    if (parts.scheme != "https" or not parts.hostname or parts.username is not None
-            or parts.query or parts.fragment or "\\" in value):
-        raise Problem(name + " must be an HTTPS base URL without credentials")
-    return value
+    allow_local = name in ("QBIT_URL", "PROWLARR_URL")
+    try:
+        parts = url.urlsplit(value)
+        if (value.startswith(("http://", "https://")) and parts.hostname
+                and parts.username is None and parts.port != 0 and not parts.netloc.endswith(":")
+                and not re.search(r"[\s\x00-\x1f\x7f\\?#]", value)
+                and (parts.scheme == "https" or (allow_local and private_http(parts)))):
+            return value
+    except ValueError:
+        pass
+    hint = " or HTTP with a private IP address" if allow_local else ""
+    raise Problem(f"{name} requires an HTTPS base URL{hint}, without credentials")
 
 
 class NoRedirect(http.HTTPRedirectHandler):
@@ -94,8 +117,13 @@ def client():
                              http.HTTPCookieProcessor(CookieJar()))
 
 
-def read(opener, address, data=None, headers=None, timeout=45):
-    if not address.startswith("https://"):
+def read(opener, address, data=None, headers=None, timeout=45, *, service_base=None):
+    # Scope authenticated requests, including returned torrent URLs, to their configured service.
+    if service_base is not None:
+        if not address.startswith(service_base + "/") or any(c in address for c in "\\\r\n"):
+            raise Problem("Unexpected service URL")
+    if not address.startswith("https://") and not (
+            service_base and private_http(url.urlsplit(service_base))):
         raise Problem("HTTPS required")
     if isinstance(data, dict):
         data = url.urlencode(data).encode()
@@ -153,7 +181,7 @@ class Services:
 
     def enabled_indexers(self, check=False):
         body = read(client(), self.prowlarr + "/api/v1/indexer",
-                    headers={"X-Api-Key": self.api_key})
+                    headers={"X-Api-Key": self.api_key}, service_base=self.prowlarr)
         enabled = {row["id"] for row in json.loads(body)
                    if row.get("enable") and str(row.get("protocol")).lower() == "torrent"}
         if self.indexers:
@@ -167,7 +195,7 @@ class Services:
     def search(self, term):
         params = {"query": term, "categories": [7020], "indexerIds": self.enabled_indexers(), "type": "search"}
         result = read(client(), self.prowlarr + "/api/v1/search?" + url.urlencode(params, doseq=True),
-                      headers={"X-Api-Key": self.api_key})
+                      headers={"X-Api-Key": self.api_key}, service_base=self.prowlarr)
         return [(row, source(row, self.prowlarr)) for row in json.loads(result)]
 
     def pages(self, term, indexer):
@@ -176,7 +204,7 @@ class Services:
             params = dict(query=term, categories=7020, indexerIds=indexer,
                           type="search", limit=100, offset=offset)
             payload = read(client(), self.prowlarr + "/api/v1/search?" + url.urlencode(params),
-                           headers={"X-Api-Key": self.api_key})
+                           headers={"X-Api-Key": self.api_key}, service_base=self.prowlarr)
             rows = json.loads(payload)
             fresh = []
             for row in rows:
@@ -199,7 +227,7 @@ class Services:
 
         def call(route, data=None, headers=None):
             return read(opener, self.qbit + "/api/v2/" + route, data,
-                        {**(headers or {}), **base_headers})
+                        {**(headers or {}), **base_headers}, service_base=self.qbit)
 
         if not self.q_key:
             login = call("auth/login", {"username": self.q_user, "password": self.q_pass})
@@ -238,7 +266,7 @@ class Services:
         if link.startswith("magnet:?"):
             field("urls", link.encode())
         else:
-            torrent = read(client(), link, headers={"X-Api-Key": self.api_key})
+            torrent = read(client(), link, headers={"X-Api-Key": self.api_key}, service_base=self.prowlarr)
             if not torrent.startswith(b"d") or not torrent.endswith(b"e"):
                 raise Problem("Unsupported release response")
             field("torrents", torrent, True)

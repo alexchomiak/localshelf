@@ -1,9 +1,10 @@
 # Variable names for Unraid. Set private values directly in masked fields.
 TLS_ENABLED=false
 ADMIN_PASSWORD=
-PROWLARR_URL=https://prowlarr.example.org
+# Private HTTP examples only. Verify the IP and host ports in Unraid.
+PROWLARR_URL=http://192.168.0.37:9696
 PROWLARR_API_KEY=
-QBIT_URL=https://qbit.example.org
+QBIT_URL=http://192.168.0.37:8080
 QBIT_API_KEY=
 QBIT_CATEGORY=localshelf
 QBIT_DOWNLOAD_ROOT=/data/downloads/localshelf

@@ -382,6 +382,79 @@ class Tests(unittest.TestCase):
         with self.assertRaises(b.Problem):
             b.book_file("/data/books/folder/link.pdf",root,self.path)
 
+    def test_http_only_for_local_download_services(self):
+        for name in ("PROWLARR_URL","QBIT_URL"):
+            for value in ("http://192.168.0.37:9696", "http://10.1.2.3:8080/qbit",
+                          "http://172.31.0.1", "http://[fd00::1]:8090", "http://127.0.0.1"):
+                with patch.dict(os.environ,{name:value}):
+                    self.assertEqual(b.endpoint(name), value)
+            for value in ("http://example.org","http://8.8.8.8", "http://169.254.169.254",
+                          "http://172.32.0.1", "http://192.168.0.37@other.test",
+                          "http://user@192.168.0.37", "http://192.168.0.37:65536",
+                          "http://192.168.0.37?token=x", "http://192.168.0.37.example.org"):
+                with patch.dict(os.environ,{name:value}), self.assertRaises(b.Problem):
+                    b.endpoint(name)
+        for name in ("CALIBRE_URL","ZLIBRARY_URL"):
+            with patch.dict(os.environ,{name:"http://192.168.0.37"}), self.assertRaises(b.Problem):
+                b.endpoint(name)
+        origin="http://192.168.0.37:9696"
+        with self.assertRaises(b.Problem):
+            b.read(None,origin+"/api/v1/indexer")
+        for other in (origin+"0/file","http://192.168.0.37:8080/file","https://example.org/file"):
+            with self.assertRaises(b.Problem):
+                b.read(None,other,service_base=origin)
+
+    @unittest.skipUnless(os.getenv("RUN_CALIBRE_TEST"),"Docker loopback test")
+    def test_local_http_integration(self):
+        calls=[]
+        class Local(b.BaseHTTPRequestHandler):
+            def log_message(self,*args):
+                pass
+            def do_GET(self):
+                calls.append((self.path,self.headers.get("X-Api-Key"),self.headers.get("Authorization")))
+                if self.path=="/redirect":
+                    self.send_response(302)
+                    self.send_header("Location","/wrong")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write({
+                    "/api/v1/indexer": b'[{"enable":true,"protocol":"torrent","id":7}]',
+                    "/api/v2/torrents/categories": b'{"localshelf":{}}',
+                    "/download": b"d4:test1:ae",
+                    "/api/v2/torrents/add": b"Ok.",
+                }.get(self.path,b"[]"))
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.do_GET()
+        server=b.ThreadingHTTPServer(("127.0.0.1",0),Local)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        root=f"http://127.0.0.1:{server.server_port}"
+        svc=b.Services.__new__(b.Services)
+        svc.prowlarr=svc.qbit=root
+        svc.api_key="indexer-fixture"
+        svc.q_key="client-fixture"
+        svc.category="localshelf"
+        svc.indexers=set()
+        self.assertEqual(svc.enabled_indexers(),[7])
+        self.assertEqual(list(svc.pages("Example",7)),[])
+        self.assertEqual(svc.search("Example"),[])
+        with self.assertRaises(urllib.error.HTTPError):
+            svc.enqueue(root+"/redirect","ls-123")
+        self.assertNotIn("/wrong",[path for path,_,_ in calls])
+        self.assertIn("verified",svc.check("qbit"))
+        self.assertEqual(svc.transfers(),[])
+        svc.enqueue(root+"/download","ls-123")
+        self.assertEqual(calls[-1][0],"/api/v2/torrents/add")
+        for path,api_key,auth in calls:
+            if path.startswith("/api/v2/"):
+                self.assertEqual((api_key,auth),(None,"Bearer client-fixture"))
+            else:
+                self.assertEqual((api_key,auth),("indexer-fixture",None))
+
     def test_sources(self):
         origin="https://index.example"
         for u in ["http://index.example/a","https://index.example.bad/a","file:///tmp/a"]:
