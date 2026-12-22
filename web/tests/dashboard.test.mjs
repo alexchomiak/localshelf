@@ -121,6 +121,9 @@ test("dashboard with isolated sample requests", async (t) => {
           items: [{ id: "release", title: "Emma", size: 1048576, seeders: 3 }],
         },
       });
+    if (path === "api/request" && !body.retry_id)
+      return route.fulfill({ json: { id: "old", retry_available: true, status: "review" } });
+    if (path === "api/request") assert.equal(body.retry_id, "old");
     writes.push([path, body.id]);
     return route.fulfill({ json: { status: "queued" } });
   });
@@ -178,6 +181,7 @@ test("dashboard with isolated sample requests", async (t) => {
   await click(/Emma/);
   assert.deepEqual(writes, [["api/recheck", "2"]]);
   await click("Request book");
+  await click("Retry missing transfer");
   await page.getByLabel("Filter by title").waitFor();
   assert.deepEqual(writes[1], ["api/request", "release"]);
   await page.setViewportSize({ width: 390, height: 844 });

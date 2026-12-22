@@ -578,7 +578,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(svc.enabled_indexers(),[7])
         self.assertEqual(list(svc.pages("Example",7)),[])
         self.assertEqual(svc.search("Example"),[])
-        with self.assertRaises(urllib.error.HTTPError):
+        with self.assertRaisesRegex(b.Problem,"indexer redirects"):
             svc.enqueue(root+"/redirect","ls-123")
         self.assertNotIn("/wrong",[path for path,_,_ in calls])
         self.assertIn("verified",svc.check("qbit"))
@@ -639,6 +639,45 @@ class Tests(unittest.TestCase):
             os.environ["QBIT_API_KEY"]="broken\nheader"
             with self.assertRaises(b.Problem):
                 b.Services()
+
+    def test_prowlarr_magnet_and_qbit_responses(self):
+        svc=b.Services.__new__(b.Services)
+        svc.prowlarr="https://fixture.test"
+        svc.qbit="https://client.test"
+        svc.api_key="fixture-key"
+        svc.q_key="fixture-client"
+        svc.category="localshelf"
+        location="magnet:?xt=urn:btih:"+"1"*40
+        for response in (b"Ok.",b"",b'{"success_count":1,"pending_count":0,"failure_count":0}',
+                         b'{"success_count":0,"pending_count":1,"failure_count":0}'):
+            redirect=urllib.error.HTTPError(svc.prowlarr,301,"redirect",{"Location":location},None)
+            with patch.object(b,"read",side_effect=[b'{"localshelf":{}}',redirect,response]) as read:
+                svc.enqueue(svc.prowlarr+"/1/download","ls-test")
+                self.assertEqual(read.call_count,3)
+                self.assertIn(location.encode(),read.call_args.args[2])
+                self.assertNotIn(b"fixture-key",read.call_args.args[2])
+        for response in (b"Fails.",b'{"success_count":0,"pending_count":0,"failure_count":1}',b'{}'):
+            with patch.object(b,"read",side_effect=[b'{"localshelf":{}}',response]):
+                with self.assertRaisesRegex(b.Problem,"did not accept"):
+                    svc.enqueue(location,"ls-test")
+
+    def test_missing_transfer_and_explicit_retry(self):
+        with patch.object(self.api,"transfers",return_value=[]):
+            result=self.s.request(self.id)
+            self.assertEqual(result["status"],"submitting")
+            with patch.object(b.time,"time",return_value=10**10):
+                self.s.poll()
+        uid=result["id"]
+        self.assertEqual(self.s.jobs()["items"][0]["status"],"review")
+        self.assertTrue(self.s.request(self.id)["retry_available"])
+        self.assertEqual(self.s.request(self.id,uid)["status"],"queued")
+        self.assertEqual(len(self.api.tags),1)
+        self.s.update(uid,"review",0,"Check qBittorrent before resubmitting")
+        self.api.tags=[]
+        with patch.object(self.api,"transfers",side_effect=[[],[{"tags":"ls-"+uid}]]):
+            self.assertTrue(self.s.request(self.id)["retry_available"])
+            self.assertEqual(self.s.request(self.id,uid)["status"],"queued")
+        self.assertEqual(self.api.tags,["ls-"+uid])
 
     def test_api_calls(self):
         services=b.Services.__new__(b.Services)

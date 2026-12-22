@@ -251,7 +251,7 @@ class Services:
 
         if not self.q_key:
             login = call("auth/login", {"username": self.q_user, "password": self.q_pass})
-            if login.strip() != b"Ok.":
+            if login.strip() not in (b"Ok.", b""):
                 raise Problem("qBittorrent login failed")
         return call
 
@@ -271,10 +271,37 @@ class Services:
             return "Library readable"
         raise Problem("Unknown integration")
 
+    def release(self, link):
+        if link.startswith("magnet:?"):
+            return link
+        try:
+            data = read(client(), link, headers={"X-Api-Key": self.api_key}, service_base=self.prowlarr)
+        except urllib.error.HTTPError as exc:
+            with exc:
+                if exc.code not in (301,302,303,307,308):
+                    raise Problem(f"Prowlarr download failed (HTTP {exc.code}). Nothing submitted.") from None
+                # Prowlarr returns a magnet in Location. Never follow a web redirect with the API key.
+                data = (exc.headers.get("Location") or "").encode()
+        except Exception as exc:
+            raise Problem(f"Prowlarr download failed ({search_failure(exc)}). Nothing submitted.") from None
+        if data.startswith(b"d") and data.endswith(b"e"):
+            return data
+        if data.startswith(b"magnet:?") and len(data)<65536:
+            magnet=data.decode("utf-8","replace")
+            if source({"protocol":"torrent","magnetUrl":magnet},self.prowlarr)==magnet:
+                return magnet
+        raise Problem("Prowlarr did not return a torrent or magnet. Check indexer redirects. Nothing submitted.")
+
     def enqueue(self, link, tag):
-        qb = self.qb()
-        if self.category not in json.loads(qb("torrents/categories")):
-            raise Problem("Create the dedicated qBittorrent category first")
+        try:
+            qb = self.qb()
+            if self.category not in json.loads(qb("torrents/categories")):
+                raise Problem("Create the dedicated qBittorrent category first")
+        except Problem:
+            raise
+        except Exception as exc:
+            raise Problem(f"qBittorrent category check failed ({search_failure(exc)}). Nothing submitted.") from None
+        release = self.release(link)
         boundary = secrets.token_hex(20)
         body = bytearray()
         def field(name, content, file=False):
@@ -283,17 +310,25 @@ class Services:
             body.extend(content + b"\r\n")
         field("tags", tag.encode())
         field("category", self.category.encode())
-        if link.startswith("magnet:?"):
-            field("urls", link.encode())
+        if isinstance(release,str):
+            field("urls", release.encode())
         else:
-            torrent = read(client(), link, headers={"X-Api-Key": self.api_key}, service_base=self.prowlarr)
-            if not torrent.startswith(b"d") or not torrent.endswith(b"e"):
-                raise Problem("Unsupported release response")
-            field("torrents", torrent, True)
+            field("torrents", release, True)
         body.extend(f"--{boundary}--\r\n".encode())
-        reply = qb("torrents/add", bytes(body), {"Content-Type": "multipart/form-data; boundary=" + boundary})
-        if reply.strip() not in (b"Ok.", b""):
-            raise Problem("qBittorrent rejected this release")
+        try:
+            reply = qb("torrents/add", bytes(body), {"Content-Type": "multipart/form-data; boundary=" + boundary})
+        except Exception as exc:
+            raise Problem(f"qBittorrent add failed ({search_failure(exc)}). Check the request tag.") from None
+        if reply.strip() in (b"Ok.", b""):
+            return
+        try:
+            result = json.loads(reply)
+            counts = [result[k] for k in ("success_count","pending_count","failure_count")]
+            if all(type(n) is int for n in counts) and counts in ([1,0,0],[0,1,0]):
+                return
+        except (ValueError, TypeError, KeyError):
+            pass
+        raise Problem("qBittorrent did not accept the release. Check for an existing transfer.")
 
     def transfers(self):
         return json.loads(self.qb()("torrents/info?" + url.urlencode({"category": self.category})))
@@ -364,6 +399,10 @@ def book_file(raw, root, mount):
     if len(choices) != 1:
         raise Problem("Expected exactly one EPUB or PDF")
     return choices[0]
+
+
+def tagged(rows, uid):
+    return [row for row in rows if "ls-"+uid in (tag.strip() for tag in row.get("tags","").split(","))]
 
 
 class Shelf:
@@ -546,7 +585,7 @@ class Shelf:
             return {"items":[item for row,link in rows
                              if (item:=self.selection("Prowlarr",row,link,seen))][:40]}
 
-    def request(self, key):
+    def request(self, key, retry_id=None):
         if not isinstance(key,str):
             raise Problem("Select a release")
         with self.lock:
@@ -556,10 +595,26 @@ class Shelf:
             _, title, fp, link = selection
             uid = secrets.token_hex(10)
             with self.connect() as db:
-                old = db.execute("SELECT id,status FROM jobs WHERE fingerprint=?", (fp,)).fetchone()
+                old = db.execute("SELECT id,status,note FROM jobs WHERE fingerprint=?", (fp,)).fetchone()
                 if old:
-                    return dict(old)
-                if isinstance(link,tuple):
+                    uid = old["id"]
+                    eligible = (not isinstance(link,tuple) and old["status"]=="review"
+                                and (old["note"]=="Check qBittorrent before resubmitting"
+                                     or old["note"].endswith("Nothing submitted.")
+                                     or old["note"].startswith(("Transfer missing.", "qBittorrent add failed",
+                                                               "qBittorrent did not accept", "Create the dedicated",
+                                                               "qBittorrent login failed"))))
+                    if not eligible:
+                        return {"id":uid,"status":old["status"]}
+                    if retry_id!=uid:
+                        return dict(old, retry_available=True)
+                    changed = db.execute("UPDATE jobs SET status='submitting',note='',created=? "
+                                         "WHERE id=? AND status='review'", (int(time.time()),uid))
+                    if not changed.rowcount:
+                        raise Problem("This request has already changed. Refresh Requests.")
+                elif retry_id is not None:
+                    raise Problem("The previous request no longer matches this release.")
+                elif isinstance(link,tuple):
                     db.execute("INSERT INTO direct_books VALUES(?,?,?,?)",
                                (uid,*link,self.services.zlib.base))
                     db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?)",
@@ -570,13 +625,33 @@ class Shelf:
         if isinstance(link,tuple):
             self.wake.set()
             return {"id":uid,"status":"queued"}
+        tag = "ls-"+uid
+        if old:
+            # Explicit retry from a fresh search. Never send again if the tag has appeared.
+            try:
+                matches = tagged(self.services.transfers(),uid)
+            except Exception:
+                self.update(uid,"review",0,old["note"])
+                raise Problem("Could not verify the previous transfer. Nothing submitted.") from None
+            if matches:
+                self.update(uid,"queued",0)
+                self.wake.set()
+                return {"id":uid,"status":"queued"}
         try:
-            self.services.enqueue(link, "ls-"+uid)
+            self.services.enqueue(link, tag)
+        except Exception as exc:
+            note = str(exc) if isinstance(exc,Problem) else "Could not submit. Check the qBittorrent tag."
+            self.update(uid,"review",0,note)
+            raise Problem(note) from None
+        # A successful HTTP response alone does not prove a transfer was added.
+        try:
+            verified = len(tagged(self.services.transfers(),uid)) == 1
         except Exception:
-            self.update(uid,"review",0,"Check qBittorrent before resubmitting")
-            raise Problem("Could not confirm submission. Check Requests.") from None
-        self.update(uid,"queued",0)
-        return {"id":uid,"status":"queued"}
+            verified = False
+        status = "queued" if verified else "submitting"
+        self.update(uid,status,0,"" if verified else "Waiting for qBittorrent to show the request tag.")
+        self.wake.set()
+        return {"id":uid,"status":status}
 
     def update(self, uid, status, progress, note="", calibre_id=None):
         with self.connect() as db:
@@ -661,6 +736,7 @@ class Shelf:
             updated = db.execute("UPDATE jobs SET status='queued',note='' WHERE id=? AND status='review' AND fingerprint NOT LIKE 'file:%'",(uid,))
             if updated.rowcount != 1:
                 raise Problem("Only requests awaiting review can be rechecked.")
+        self.wake.set()
         return {"status":"queued"}
 
     def direct_import(self, job):
@@ -775,11 +851,11 @@ class Shelf:
         rows = self.services.transfers()
         for job in pending:
             uid = job["id"]
-            if job["status"] == "submitting" and time.time()-job["created"] < 180:
+            if job["status"] == "submitting" and not job["note"] and time.time()-job["created"] < 180:
                 continue
-            matches = [r for r in rows if "ls-"+uid in [s.strip() for s in r.get("tags","").split(",")]]
+            matches = tagged(rows,uid)
             if not matches:
-                if time.time()-job["created"] > 600:
+                if time.time()-job["created"] > (90 if job["status"]=="submitting" else 600):
                     self.update(uid,"review",0,"Transfer missing. Check tag, category or duplicates")
                 continue
             row = matches[0]
@@ -925,7 +1001,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     answer = shelf.search(args.get("query"))
             elif self.path == PREFIX+"request":
-                answer = shelf.request(args.get("id"))
+                answer = shelf.request(args.get("id"),args.get("retry_id"))
             elif self.path == PREFIX+"requests":
                 answer = shelf.jobs(args.get("ids"))
             else:

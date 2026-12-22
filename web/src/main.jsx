@@ -39,7 +39,7 @@ const pages = {
 const statuses = {
   review: "Needs review",
   queued: "Queued",
-  submitting: "Submitting",
+  submitting: "Verifying transfer",
   downloading: "Downloading",
   importing: "Importing",
   duplicate: "Duplicate",
@@ -450,7 +450,11 @@ function App({ session, logout }) {
     searchId.current++;
     setPending("action");
     try {
-      const r = await call(route, { id: selected.id });
+      const r = await call(route, { id: selected.id, retry_id: selected.retryId });
+      if (r.retry_available) {
+        select({ ...selected, retryId: r.id, error: "" });
+        return;
+      }
       setNotice(
         route === "recheck"
           ? selected.direct
@@ -894,7 +898,9 @@ function App({ session, logout }) {
                 ? (selected.size / 1048576).toFixed(1) + " MiB"
                 : "Size unknown"}
               .
-              {selected.source === "Z-Library"
+              {selected.retryId
+                ? " The previous transfer was not confirmed. Local Shelf will check the tag first and only submit again if it is missing."
+                : selected.source === "Z-Library"
                 ? " Download directly and import into Calibre?"
                 : " Send to qBittorrent for download and automatic Calibre import?"}
             </p>
@@ -919,7 +925,7 @@ function App({ session, logout }) {
                 <p>
                   {selected.direct
                     ? "Check Calibre first. Retrying downloads this file again and may import it."
-                    : "Check Calibre first. Rechecking looks for the existing transfer and may retry its import. It won’t start another download."}
+                    : "Recheck looks for an existing transfer and may retry its import. If the transfer is missing, search for the same release in Discover and select it again to confirm a retry."}
                 </p>
               )}
             </>
@@ -940,7 +946,9 @@ function App({ session, logout }) {
                 onClick={() => action(selected.release ? "request" : "recheck")}
               >
                 {pending === "action" ? <Spinner /> : null}
-                {selected.release
+                {selected.retryId
+                  ? "Retry missing transfer"
+                  : selected.release
                   ? "Request book"
                   : selected.direct
                     ? "Retry download"
