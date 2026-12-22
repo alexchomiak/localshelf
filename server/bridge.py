@@ -618,6 +618,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):
         pass
 
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        # A deployment check only. Docker network isolation restricts who can reach this port.
+        if getattr(self.server, "proxy_only", False) and self.headers.get_all("X-Forwarded-Proto") != ["https"]:
+            self.send_error(403, "Expected an HTTPS reverse proxy")
+            return False
+        return True
+
     def do_GET(self):
         path = url.urlsplit(self.path).path
         if path in ("/discover", "/discover/"):
@@ -694,17 +703,31 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(answer)
 
 
+def listener(host="0.0.0.0", port=None, secret_dir=Path("/run/secrets")):
+    mode = os.getenv("TLS_ENABLED", "true").strip().lower()
+    if mode not in ("true", "false"):
+        raise Problem("TLS_ENABLED must be true or false")
+    ctx = None
+    if mode == "true":
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(secret_dir/"tls.crt", secret_dir/"tls.key")
+    if port is None:
+        port = 8443 if ctx else 8080
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.proxy_only = ctx is None
+    if ctx:
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    return server
+
+
 def main():
     os.umask(0o077)
     token = secret("discover_token")
     if not re.fullmatch("[A-Za-z0-9_-]{24,128}", token):
         raise Problem("Set a 24–128 character random URL-safe token")
     shelf = Shelf(Services())
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.load_cert_chain("/run/secrets/tls.crt","/run/secrets/tls.key")
-    server = ThreadingHTTPServer(("0.0.0.0",8443),Handler)
-    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    server = listener()
     server.shelf = shelf
     server.auth = ("Bearer "+token).encode()
 

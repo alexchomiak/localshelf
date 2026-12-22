@@ -20,7 +20,7 @@ The clients use cursor-based long polling. Batches contain up to 60 items, waiti
 
 Use one connector instance, a test Calibre library and a dedicated qBittorrent category first. Existing Readarr jobs should use a different category. Nothing here changes your existing applications' configuration.
 
-1. In Unraid **Docker → Add Container**, set Name to `localshelf`, Repository to `alexchomiak/localshelf:latest`, and map TCP 8443 to an unused proxy-reachable port. Use the [variable list](unraid-variables.example) as a reference when adding individual variables. Replace example values with verified ones. Suggested Extra Parameters are `--user=10001:10001 --read-only --tmpfs=/tmp:rw,nosuid,nodev,size=512m --cap-drop=ALL --security-opt=no-new-privileges:true`.
+1. In Unraid **Docker → Add Container**, set Name to `localshelf`, Repository to `alexchomiak/localshelf:latest`, and choose the private proxy network. Use the [variable list](unraid-variables.example) as a reference when adding individual variables. Replace example values with verified ones. Suggested Extra Parameters are `--user=10001:10001 --read-only --tmpfs=/tmp:rw,nosuid,nodev,size=512m --cap-drop=ALL --security-opt=no-new-privileges:true`.
 2. Provide HTTPS base URLs without API suffixes for Prowlarr and qBittorrent. Use a trusted HTTPS Content Server URL without `/opds`, and the actual Calibre server library ID, which can differ from the display name. Omit `INDEXER_IDS` or leave it blank to search all currently enabled Prowlarr torrent indexers. Local Shelf checks the list on each new search. To restrict searches, set a comma-separated list of IDs such as `1,2`. Disabled and Usenet indexers are excluded. Check that the chosen indexers actually return eligible links. Plain HTTP endpoints are rejected. If a service is HTTP-only, provide a secured endpoint before enabling it. Do not expose these admin UIs to the internet.
 3. Create the `localshelf` category in qBittorrent and configure its dedicated save path. Set `QBIT_DOWNLOAD_ROOT` to the absolute directory **as reported inside qBittorrent**. Map the same folder on Unraid to `/downloads` read-only. For example, if `QBIT_DOWNLOAD_ROOT` is `/data/downloads/localshelf` and the corresponding host path is `/mnt/user/data/downloads/localshelf`, use the latter as the host path. Do not mount your whole media share.
 4. Create `state/` and `secrets/` under the Local Shelf appdata directory. Map them to `/state` read/write and `/run/secrets` read-only. Set ownership to the configured numeric UID/GID, with directories mode 0700 and secret files 0600. The process needs read access to downloads and write access to state. The state directory contains the SQLite job ledger with titles, status and fingerprints. Back it up. The connector is designed for one user and all holders of the token share the same request list.
@@ -32,10 +32,23 @@ Use one connector instance, a test Calibre library and a dedicated qBittorrent c
 | `prowlarr_key` | Prowlarr API key |
 | `qbit_user`, `qbit_password` | qBittorrent Web UI credentials |
 | `calibre_user`, `calibre_password` | Dedicated account allowed to add books only to the intended library |
-| `tls.crt`, `tls.key` | TLS certificate chain and matching private key for the connector |
+| `tls.crt`, `tls.key` | Required only for direct TLS on 8443. Omit both with TLS_ENABLED=false. |
 
-6. Route your chosen HTTPS hostname's entire `/discover/` prefix (including assets and `/discover/api/`) to the bridge on port 8443 over verified HTTPS, preserving path and Authorization. Use the correct upstream certificate name. If using a proxy in a separate container, use a private network or a restricted LAN bind IP reachable by that proxy. Avoid direct public exposure. Restrict access, limit request rates and set an upstream timeout of at least 90 seconds. All endpoints must use trusted certificates. No login cookies or Calibre credentials are needed by Discover. Restart the connector when rotating its secrets or certificate.
-7. Click **Apply**, confirm the container starts and enable Autostart. The container listens on HTTPS only. If startup fails check permissions, TLS files, UID/GID and environment values. The bundled Calibre CLI must be compatible with the target Content Server version.
+6. For a private Nginx deployment, set `TLS_ENABLED=false`. Connect only Local Shelf and Nginx to a dedicated Docker bridge with outbound access. Leave port 8080 unpublished. Terminate HTTPS at Nginx and preserve the entire `/discover/` prefix and Authorization header. Nginx must overwrite `X-Forwarded-Proto` with `https`. Other containers with network access could forge that header or intercept unencrypted tokens, so isolate the network. Use [Cloudflare Full (strict)](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/) when Cloudflare connects to Nginx over HTTPS.
+7. If `TLS_ENABLED` is unset or true, the server uses HTTPS on 8443 and requires the certificate and key above. A missing certificate never triggers a plaintext fallback. Both modes require HTTPS for browser, Kindle and outbound service URLs. Click **Apply** and enable Autostart. Restart the connector after changing secret files.
+
+In the HTTPS Nginx virtual host, use the following [proxy settings](https://nginx.org/en/docs/http/ngx_http_proxy_module.html) for private HTTP mode.
+
+```nginx
+location /discover/ {
+    proxy_pass http://localshelf:8080;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Authorization $http_authorization;
+    proxy_read_timeout 100s;
+    proxy_cache off;
+}
+```
 
 ## Web dashboard
 

@@ -15,5 +15,5 @@ COPY server/*.py ./server/
 COPY server/SHELFBRIDGE-LICENSE ./server/
 COPY --from=dashboard /ui/dist ./server/static/
 USER 10001:10001
-EXPOSE 8443
+EXPOSE 8443 8080
 ENTRYPOINT ["python3","/app/server/bridge.py"]

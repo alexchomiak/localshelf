@@ -64,16 +64,55 @@ class Tests(unittest.TestCase):
         self.s = b.Shelf(self.api,self.path,self.path)
         self.id = self.s.search("Orchard")["items"][0]["id"]
 
+    def test_tls_defaults(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(FileNotFoundError):
+                b.listener("127.0.0.1", 0, self.path)
+            os.environ["TLS_ENABLED"] = "fales"
+            with self.assertRaises(b.Problem):
+                b.listener("127.0.0.1", 0, self.path)
+
+    @unittest.skipUnless(os.getenv("RUN_CALIBRE_TEST"),"Docker proxy test")
+    def test_private_proxy(self):
+        with patch.dict(os.environ, {"TLS_ENABLED":"false", "QBIT_URL":"http://qbit.test"}):
+            with self.assertRaises(b.Problem):
+                b.endpoint("QBIT_URL")
+            server=b.listener("127.0.0.1", 0, self.path)
+        self.assertTrue(server.proxy_only)
+        server.auth=b"Bearer fixture"
+        server.shelf=self.s
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base="http://127.0.0.1:%d/discover/"%server.server_port
+        headers={"X-Forwarded-Proto":"https","Content-Type":"application/json"}
+        for proto in ("", "http", "http, https"):
+            req=urllib.request.Request(base,headers={"X-Forwarded-Proto":proto} if proto else {})
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(req,timeout=5)
+            self.assertEqual(error.exception.code,403)
+        with urllib.request.urlopen(urllib.request.Request(base,headers=headers),timeout=5) as res:
+            self.assertIn(b"<title>Local Shelf</title>",res.read())
+        req=urllib.request.Request(base+"api/requests",data=b"{}",headers=headers)
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(req,timeout=5)
+        self.assertEqual(error.exception.code,401)
+        req.add_header("Authorization","Bearer fixture")
+        with urllib.request.urlopen(req,timeout=5) as res:
+            self.assertEqual(json.load(res)["items"],[])
+
     @unittest.skipUnless(os.getenv("RUN_CALIBRE_TEST"),"Docker loopback test")
     def test_tls_api(self):
         cert, key = self.path/"test.crt", self.path/"test.key"
         subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes",
                         "-subj","/CN=localhost","-addext","subjectAltName=IP:127.0.0.1",
                         "-days","1","-keyout",str(key),"-out",str(cert)],check=True,capture_output=True)
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(cert,key)
-        server=b.ThreadingHTTPServer(("127.0.0.1",0),b.Handler)
-        server.socket=ctx.wrap_socket(server.socket,server_side=True)
+        cert.rename(self.path/"tls.crt")
+        key.rename(self.path/"tls.key")
+        cert = self.path/"tls.crt"
+        with patch.dict(os.environ, {}, clear=True):
+            server=b.listener("127.0.0.1", 0, self.path)
+        self.assertFalse(server.proxy_only)
         server.auth=b"Bearer fixture"
         server.shelf=self.s
         threading.Thread(target=server.serve_forever,daemon=True).start()
